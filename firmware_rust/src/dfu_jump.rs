@@ -66,10 +66,7 @@ pub fn failsafe_check() {
 pub fn enter() -> ! {
     board::led_green_set(false);
     board::led_red_set(false);
-
-    if systemcontrol::periph_is_ready(Periph::Usb0) {
-        usb::dev_disconnect();
-    }
+    crate::usb::device::disconnect();
 
     cortex_m::interrupt::disable();
 

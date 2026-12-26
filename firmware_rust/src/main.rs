@@ -55,8 +55,11 @@ impl AppState {
                 self.led_on = !self.led_on;
                 board::led_red_set(self.led_on);
             }
+        } else if usb::device::is_configured() {
+            // Solid Green when USB host has enumerated and configured the probe.
+            board::led_green_set(true);
         } else {
-            // Slow Green heartbeat while awaiting USB enumeration (Phase 3 adds USB).
+            // Slow Green blink while awaiting USB host enumeration.
             if now_ms.wrapping_sub(self.last_toggle_ms) >= 500 {
                 self.last_toggle_ms = now_ms;
                 self.led_on = !self.led_on;
@@ -75,6 +78,11 @@ fn main() -> ! {
     let ulpi_present = board::has_ulpi_phy();
     let board_ok = (hw_version == board::HW_VERSION_LP_XDS110ET) && ulpi_present;
 
+    protocol::xds_cmd::init(&FIRMWARE_VERSION);
+    gpio::aux_gpio::init();
+    uart::cdc_uart::init();
+    usb::device::init(&FIRMWARE_VERSION);
+
     let mut app = AppState {
         board_ok,
         led_on: false,
@@ -82,7 +90,14 @@ fn main() -> ! {
     };
 
     loop {
+        let mut did_work = protocol::xds_cmd::poll();
+        if uart::cdc_uart::poll() {
+            did_work = true;
+        }
         app.update_leds();
-        cortex_m::asm::wfi();
+
+        if !did_work {
+            cortex_m::asm::wfi();
+        }
     }
 }
