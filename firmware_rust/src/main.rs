@@ -84,6 +84,7 @@ fn main() -> ! {
     }
 
     protocol::xds_cmd::init(&FIRMWARE_VERSION);
+    dap::cmsis_dap::init(&FIRMWARE_VERSION);
     gpio::aux_gpio::init();
     uart::cdc_uart::init();
     usb::device::init(&FIRMWARE_VERSION);
@@ -97,6 +98,9 @@ fn main() -> ! {
     loop {
         let mut did_work = protocol::xds_cmd::poll();
         if uart::cdc_uart::poll() {
+            did_work = true;
+        }
+        if !bmp::mode::is_active() && dap::cmsis_dap::poll() {
             did_work = true;
         }
         app.update_leds();
