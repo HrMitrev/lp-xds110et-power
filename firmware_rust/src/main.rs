@@ -78,6 +78,11 @@ fn main() -> ! {
     let ulpi_present = board::has_ulpi_phy();
     let board_ok = (hw_version == board::HW_VERSION_LP_XDS110ET) && ulpi_present;
 
+    if board_ok {
+        energytrace::et_hdr::init();
+        energytrace::et_hdr::boot_calibrate();
+    }
+
     protocol::xds_cmd::init(&FIRMWARE_VERSION);
     gpio::aux_gpio::init();
     uart::cdc_uart::init();

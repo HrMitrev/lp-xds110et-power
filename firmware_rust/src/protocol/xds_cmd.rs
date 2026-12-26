@@ -34,12 +34,19 @@ pub const CMD_JTAG_GOTO_STATE: u8 = 0x09;
 pub const CMD_SET_SRST: u8 = 0x0E;
 pub const CMD_SWO_ROUTE_ENABLE: u8 = 0x19;
 pub const CMD_SWO_ROUTE_DISABLE: u8 = 0x1A;
+pub const CMD_ET_SETUP: u8 = 0x1D;
+pub const CMD_ET_CAL: u8 = 0x1E;
+pub const CMD_ET_START: u8 = 0x1F;
+pub const CMD_ET_STOP: u8 = 0x20;
+pub const CMD_ET_CLEANUP: u8 = 0x21;
 pub const CMD_ENTER_DFU: u8 = 0x26;
 pub const CMD_CONNECT_ET: u8 = 0x28;
 pub const CMD_GPIO_GET: u8 = 0x29;
 pub const CMD_GPIO_SET: u8 = 0x2A;
 pub const CMD_CJTAG_CONNECT: u8 = 0x2B;
 pub const CMD_CJTAG_DISCONNECT: u8 = 0x2C;
+pub const CMD_ET_RANGE: u8 = 0x30;
+pub const CMD_ET_DIG: u8 = 0x31;
 pub const CMD_SET_SUPPLY: u8 = 0x32;
 pub const CMD_JTAG_SET_MODE_EX: u8 = 0x39;
 pub const CMD_ET_DIG_ARGS: u8 = 0x44;
@@ -202,6 +209,65 @@ fn dispatch_frame(st: &mut XdsCmdState, payload_len: usize) {
             );
             st.resp_buf[RESP_HEADER_SIZE + 4] = caps;
             resp_len = 5;
+        }
+
+        CMD_ET_RANGE => {
+            if args_len < 1 {
+                err = ERR_INVALID_PARAM;
+            } else {
+                err = et_hdr::set_range(st.req_buf[4]);
+            }
+        }
+
+        CMD_ET_DIG => {
+            if args_len < 1 {
+                err = ERR_INVALID_PARAM;
+            } else {
+                err = et_hdr::set_dig(st.req_buf[4]);
+            }
+        }
+
+        CMD_ET_SETUP => {
+            if args_len < 7 {
+                err = ERR_INVALID_PARAM;
+            } else {
+                err = et_hdr::setup(
+                    st.req_buf[4],
+                    st.req_buf[5],
+                    read_u32le(&st.req_buf[6..10]),
+                    st.req_buf[10],
+                );
+            }
+        }
+
+        CMD_ET_CAL => {
+            if args_len < 2 {
+                err = ERR_INVALID_PARAM;
+            } else {
+                let (e, cal_sum, cal_cnt) = et_hdr::get_calibration(read_u16le(&st.req_buf[4..6]));
+                err = e;
+                write_i32le(
+                    &mut st.resp_buf[RESP_HEADER_SIZE..RESP_HEADER_SIZE + 4],
+                    cal_sum,
+                );
+                write_u32le(
+                    &mut st.resp_buf[RESP_HEADER_SIZE + 4..RESP_HEADER_SIZE + 8],
+                    cal_cnt,
+                );
+                resp_len = 8;
+            }
+        }
+
+        CMD_ET_START => {
+            err = et_hdr::start();
+        }
+
+        CMD_ET_STOP => {
+            err = et_hdr::stop();
+        }
+
+        CMD_ET_CLEANUP => {
+            err = et_hdr::cleanup();
         }
 
         CMD_ET_DIG_ARGS | CMD_JTAG_SET_MODE_EX => {
