@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <libopencm3/cm3/cortex.h>
+
 #include "bmp_mode.h"
 #include "board_lp_xds110et.h"
 #include "dfu_jump.h"
@@ -246,7 +248,7 @@ char gdb_if_getchar(void)
         }
         bmp_mode_background_poll();
         if (usb_cdc_rx_available(USB_CDC_PORT_AUX) == 0U) {
-            __WFI();
+            cm_wfi();
         }
     }
 

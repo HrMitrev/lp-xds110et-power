@@ -1,10 +1,10 @@
 /*
  * et_hdr.c - LP-XDS110ET EnergyTrace HDR (ADS127L01 + SSI1 + uDMA) driver.
  *
- * Uses MSP432E4 DriverLib exclusively:
+ * Uses libopencm3 MSP432E4 APIs exclusively:
  *   - SSI1 Master (Mode 1: CPOL=0, CPHA=1, 8-bit, 15 MHz SCLK)
  *   - PB4 (ADS127L01 nDRDY) falling-edge hardware DMA trigger -> uDMA Ch 5
- *     pushes 4 dummy bytes per sample into SSI1->DR (32 SCLKs = 2.13 us < 3.91 us)
+ *     pushes 4 dummy bytes per sample into SSI_DR(SSI1) (32 SCLKs = 2.13 us < 3.91 us)
  *   - uDMA Ch 24 (SSI1 RX) ping-pongs 1024-byte frames directly into two
  *     pre-framed 1030-byte (0x68) Bulk 1 IN packet buffers (1 kHz ISR rate).
  */
@@ -13,15 +13,14 @@
 
 #include <string.h>
 
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/nvic.h>
+#include <libopencm3/msp432/e4/gpio.h>
+#include <libopencm3/msp432/e4/ssi.h>
+#include <libopencm3/msp432/e4/systemcontrol.h>
+#include <libopencm3/msp432/e4/udma.h>
+
 #include "board_lp_xds110et.h"
-#include "driverlib/gpio.h"
-#include "driverlib/interrupt.h"
-#include "driverlib/pin_map.h"
-#include "driverlib/rom.h"
-#include "driverlib/rom_map.h"
-#include "driverlib/ssi.h"
-#include "driverlib/sysctl.h"
-#include "driverlib/udma.h"
 #include "usb/usb_device.h"
 
 /* SSI1 clock rate: 120 MHz / 8 = 15.0 MHz SCLK (32 clocks = 2.13 us per sample) */
@@ -68,25 +67,25 @@ static et_hdr_state_t s_et __attribute__((aligned(1024)));
 static void et_switch_shunt_enable(bool enable)
 {
     /* PM0 (ET_BYPASS): HIGH routes current through 1 ohm shunt, LOW bypasses shunt */
-    MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_BYPASS_PIN, enable ? BOARD_ET_BYPASS_PIN : 0U);
+    gpio_write_pins(BOARD_ET_SW_PORT_BASE, BOARD_ET_BYPASS_PIN, enable ? BOARD_ET_BYPASS_PIN : 0U);
 }
 
 static void et_switch_calibrate_isolate(bool isolate_target)
 {
     /* PM1 (ET_CALIBRATE): HIGH disconnects LP_VDD target & connects cal resistor bank */
-    MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_CALIBRATE_PIN, isolate_target ? BOARD_ET_CALIBRATE_PIN : 0U);
+    gpio_write_pins(BOARD_ET_SW_PORT_BASE, BOARD_ET_CALIBRATE_PIN, isolate_target ? BOARD_ET_CALIBRATE_PIN : 0U);
 }
 
 static void et_adc_start_pin_set(bool high)
 {
     /* PM2 (ET_PM2): ADS127L01 START pin */
-    MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_ADC_START_PIN, high ? BOARD_ET_ADC_START_PIN : 0U);
+    gpio_write_pins(BOARD_ET_SW_PORT_BASE, BOARD_ET_ADC_START_PIN, high ? BOARD_ET_ADC_START_PIN : 0U);
 }
 
 static void et_cal_resistors_all_off(void)
 {
-    MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL0_PIN | BOARD_ET_CAL1_PIN, 0U);
-    MAP_GPIOPinWrite(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN, 0U);
+    gpio_clear(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL0_PIN | BOARD_ET_CAL1_PIN);
+    gpio_clear(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN);
 }
 
 static void et_cal_select_resistor(uint16_t cal_idx)
@@ -95,13 +94,13 @@ static void et_cal_select_resistor(uint16_t cal_idx)
 
     switch (cal_idx) {
     case ET_CAL_IDX_40_2_MA:
-        MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL0_PIN, BOARD_ET_CAL0_PIN);
+        gpio_set(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL0_PIN);
         break;
     case ET_CAL_IDX_90_4_MA:
-        MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL1_PIN, BOARD_ET_CAL1_PIN);
+        gpio_set(BOARD_ET_SW_PORT_BASE, BOARD_ET_CAL1_PIN);
         break;
     case ET_CAL_IDX_1_5_MA:
-        MAP_GPIOPinWrite(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN, BOARD_ET_CAL2_PIN);
+        gpio_set(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN);
         break;
     case ET_CAL_IDX_ZERO_MA:
     default:
@@ -112,16 +111,16 @@ static void et_cal_select_resistor(uint16_t cal_idx)
 static void et_adc_reset_pulse(void)
 {
     /* Pulse PN3 (ADS127L01 nRESET/nPWDN) LOW -> HIGH */
-    MAP_GPIOPinWrite(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN, 0U);
+    gpio_clear(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN);
     board_delay_us(200U);
-    MAP_GPIOPinWrite(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN, BOARD_ET_ADC_NRESET_PIN);
+    gpio_set(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN);
     board_delay_ms(2U);
 }
 
 static void et_ssi1_drain_rx_fifo(void)
 {
     uint32_t dummy = 0U;
-    while (MAP_SSIDataGetNonBlocking(BOARD_ET_SSI_BASE, &dummy) != 0) {
+    while (ssi_data_get_nonblocking(BOARD_ET_SSI_BASE, &dummy)) {
     }
 }
 
@@ -129,63 +128,63 @@ static void et_ssi1_drain_rx_fifo(void)
 
 static void et_dma_configure_rx(void)
 {
-    MAP_uDMAChannelAssign(UDMA_CH24_SSI1RX);
-    MAP_uDMAChannelAttributeEnable(UDMA_CH24_SSI1RX, UDMA_ATTR_HIGH_PRIORITY);
-    MAP_uDMAChannelAttributeDisable(UDMA_CH24_SSI1RX, UDMA_ATTR_USEBURST | UDMA_ATTR_ALTSELECT | UDMA_ATTR_REQMASK);
+    udma_channel_assign(UDMA_CH24_SSI1RX);
+    udma_channel_attr_enable(UDMA_CH24_SSI1RX, UDMA_ATTR_HIGH_PRIORITY);
+    udma_channel_attr_disable(UDMA_CH24_SSI1RX, UDMA_ATTR_USEBURST | UDMA_ATTR_ALTSELECT | UDMA_ATTR_REQMASK);
 
     const uint32_t rx_ctrl = UDMA_SIZE_8 | UDMA_SRC_INC_NONE | UDMA_DST_INC_8 | UDMA_ARB_4;
-    MAP_uDMAChannelControlSet(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, rx_ctrl);
-    MAP_uDMAChannelControlSet(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, rx_ctrl);
+    udma_channel_control_set(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, rx_ctrl);
+    udma_channel_control_set(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, rx_ctrl);
 
-    MAP_uDMAChannelTransferSet(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, (void *)&SSI1->DR,
-        &s_et.pkt_ping[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
-    MAP_uDMAChannelTransferSet(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, (void *)&SSI1->DR,
-        &s_et.pkt_pong[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
+    udma_channel_transfer_set(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG,
+        (void *)&SSI_DR(BOARD_ET_SSI_BASE), &s_et.pkt_ping[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
+    udma_channel_transfer_set(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG,
+        (void *)&SSI_DR(BOARD_ET_SSI_BASE), &s_et.pkt_pong[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
 
-    MAP_SSIDMAEnable(BOARD_ET_SSI_BASE, SSI_DMA_RX);
-    MAP_SSIIntClear(BOARD_ET_SSI_BASE, SSI_DMARX);
-    MAP_SSIIntEnable(BOARD_ET_SSI_BASE, SSI_DMARX);
-    MAP_uDMAChannelEnable(UDMA_CH24_SSI1RX);
+    ssi_enable_dma(BOARD_ET_SSI_BASE, SSI_DMACTL_RXDMAE);
+    ssi_clear_interrupt_flags(BOARD_ET_SSI_BASE, SSI_INT_DMARX);
+    ssi_enable_interrupts(BOARD_ET_SSI_BASE, SSI_INT_DMARX);
+    udma_channel_enable(UDMA_CH24_SSI1RX);
 }
 
 static void et_dma_configure_tx_trigger(void)
 {
-    MAP_uDMAChannelAssign(UDMA_CH5_GPIOB);
-    MAP_uDMAChannelAttributeEnable(UDMA_CH5_GPIOB, UDMA_ATTR_USEBURST | UDMA_ATTR_HIGH_PRIORITY);
-    MAP_uDMAChannelAttributeDisable(UDMA_CH5_GPIOB, UDMA_ATTR_ALTSELECT | UDMA_ATTR_REQMASK);
+    udma_channel_assign(UDMA_CH5_GPIOB);
+    udma_channel_attr_enable(UDMA_CH5_GPIOB, UDMA_ATTR_USEBURST | UDMA_ATTR_HIGH_PRIORITY);
+    udma_channel_attr_disable(UDMA_CH5_GPIOB, UDMA_ATTR_ALTSELECT | UDMA_ATTR_REQMASK);
 
     const uint32_t tx_ctrl = UDMA_SIZE_8 | UDMA_SRC_INC_NONE | UDMA_DST_INC_NONE | UDMA_ARB_4;
-    MAP_uDMAChannelControlSet(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, tx_ctrl);
-    MAP_uDMAChannelControlSet(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, tx_ctrl);
+    udma_channel_control_set(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, tx_ctrl);
+    udma_channel_control_set(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, tx_ctrl);
 
-    MAP_uDMAChannelTransferSet(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[0],
-        (void *)&SSI1->DR, ET_STREAM_PAYLOAD_BYTES);
-    MAP_uDMAChannelTransferSet(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[1],
-        (void *)&SSI1->DR, ET_STREAM_PAYLOAD_BYTES);
+    udma_channel_transfer_set(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[0],
+        (void *)&SSI_DR(BOARD_ET_SSI_BASE), ET_STREAM_PAYLOAD_BYTES);
+    udma_channel_transfer_set(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[1],
+        (void *)&SSI_DR(BOARD_ET_SSI_BASE), ET_STREAM_PAYLOAD_BYTES);
 
-    MAP_SSIDMAEnable(BOARD_ET_SSI_BASE, SSI_DMA_TX);
-    MAP_uDMAChannelEnable(UDMA_CH5_GPIOB);
-    MAP_GPIODMATriggerEnable(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
+    ssi_enable_dma(BOARD_ET_SSI_BASE, SSI_DMACTL_TXDMAE);
+    udma_channel_enable(UDMA_CH5_GPIOB);
+    gpio_enable_dma_trigger(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
 }
 
 static void et_dma_stop_all(void)
 {
     et_adc_start_pin_set(false);
 
-    NVIC_DisableIRQ(GPIOB_IRQn);
-    NVIC_DisableIRQ(SSI1_IRQn);
+    nvic_disable_irq(NVIC_GPIOB_IRQ);
+    nvic_disable_irq(NVIC_SSI1_IRQ);
 
-    MAP_GPIOIntDisable(BOARD_ET_DRDY_PORT_BASE, GPIO_INT_DMA);
-    MAP_GPIOIntClear(BOARD_ET_DRDY_PORT_BASE, GPIO_INT_DMA);
-    MAP_GPIODMATriggerDisable(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
+    gpio_disable_dma_interrupt(BOARD_ET_DRDY_PORT_BASE);
+    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
+    gpio_disable_dma_trigger(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
 
-    MAP_uDMAChannelDisable(UDMA_CH5_GPIOB);
-    MAP_uDMAChannelDisable(UDMA_CH24_SSI1RX);
+    udma_channel_disable(UDMA_CH5_GPIOB);
+    udma_channel_disable(UDMA_CH24_SSI1RX);
 
-    MAP_SSIIntDisable(BOARD_ET_SSI_BASE, SSI_DMARX);
-    MAP_SSIIntClear(BOARD_ET_SSI_BASE, SSI_DMARX);
-    MAP_SSIDMADisable(BOARD_ET_SSI_BASE, SSI_DMA_RX | SSI_DMA_TX);
-    MAP_SSIDisable(BOARD_ET_SSI_BASE);
+    ssi_disable_interrupts(BOARD_ET_SSI_BASE, SSI_INT_DMARX);
+    ssi_clear_interrupt_flags(BOARD_ET_SSI_BASE, SSI_INT_DMARX);
+    ssi_disable_dma(BOARD_ET_SSI_BASE, SSI_DMACTL_RXDMAE | SSI_DMACTL_TXDMAE);
+    ssi_disable(BOARD_ET_SSI_BASE);
 
     s_et.dma_mode = ET_DMA_IDLE;
 }
@@ -201,49 +200,49 @@ static void et_dma_start_capture(et_dma_mode_t mode)
     et_dma_configure_rx();
     et_dma_configure_tx_trigger();
 
-    MAP_GPIOIntClear(BOARD_ET_DRDY_PORT_BASE, GPIO_INT_DMA);
-    MAP_GPIOIntEnable(BOARD_ET_DRDY_PORT_BASE, GPIO_INT_DMA);
+    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
+    gpio_enable_dma_interrupt(BOARD_ET_DRDY_PORT_BASE);
 
-    NVIC_ClearPendingIRQ(GPIOB_IRQn);
-    NVIC_ClearPendingIRQ(SSI1_IRQn);
-    NVIC_EnableIRQ(SSI1_IRQn);
-    NVIC_EnableIRQ(GPIOB_IRQn);
+    nvic_clear_pending_irq(NVIC_GPIOB_IRQ);
+    nvic_clear_pending_irq(NVIC_SSI1_IRQ);
+    nvic_enable_irq(NVIC_SSI1_IRQ);
+    nvic_enable_irq(NVIC_GPIOB_IRQ);
 
-    MAP_SSIEnable(BOARD_ET_SSI_BASE);
+    ssi_enable(BOARD_ET_SSI_BASE);
     et_adc_start_pin_set(true);
 }
 
-/* ---- Hardware Interrupt Handlers (Override Weak Vectors in startup_gcc.c) ---- */
+/* ---- Hardware Interrupt Handlers (Override Weak Vectors in libopencm3) ---- */
 
-void gpiob_irq_handler(void)
+void gpiob_isr(void)
 {
-    MAP_GPIOIntClear(BOARD_ET_DRDY_PORT_BASE, GPIO_INT_DMA);
+    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
 
     if (s_et.dma_mode != ET_DMA_STREAMING) {
         return;
     }
 
-    if (MAP_uDMAChannelModeGet(UDMA_CH5_GPIOB | UDMA_PRI_SELECT) == UDMA_MODE_STOP) {
-        MAP_uDMAChannelTransferSet(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[0],
-            (void *)&SSI1->DR, ET_STREAM_PAYLOAD_BYTES);
+    if (udma_channel_mode_get(UDMA_CH5_GPIOB | UDMA_PRI_SELECT) == UDMA_MODE_STOP) {
+        udma_channel_transfer_set(UDMA_CH5_GPIOB | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[0],
+            (void *)&SSI_DR(BOARD_ET_SSI_BASE), ET_STREAM_PAYLOAD_BYTES);
     }
 
-    if (MAP_uDMAChannelModeGet(UDMA_CH5_GPIOB | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
-        MAP_uDMAChannelTransferSet(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[1],
-            (void *)&SSI1->DR, ET_STREAM_PAYLOAD_BYTES);
+    if (udma_channel_mode_get(UDMA_CH5_GPIOB | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
+        udma_channel_transfer_set(UDMA_CH5_GPIOB | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, &s_et.tx_dummy[1],
+            (void *)&SSI_DR(BOARD_ET_SSI_BASE), ET_STREAM_PAYLOAD_BYTES);
     }
 
-    MAP_uDMAChannelEnable(UDMA_CH5_GPIOB);
+    udma_channel_enable(UDMA_CH5_GPIOB);
 }
 
-void ssi1_irq_handler(void)
+void ssi1_isr(void)
 {
-    uint32_t status = MAP_SSIIntStatus(BOARD_ET_SSI_BASE, true);
-    MAP_SSIIntClear(BOARD_ET_SSI_BASE, status);
+    uint32_t status = ssi_get_interrupt_status(BOARD_ET_SSI_BASE, true);
+    ssi_clear_interrupt_flags(BOARD_ET_SSI_BASE, status);
 
     if (s_et.dma_mode == ET_DMA_CALIBRATING) {
         /* Both ping (discarded settling) and pong (measured) finished */
-        if (MAP_uDMAChannelModeGet(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
+        if (udma_channel_mode_get(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
             s_et.cal_capture_done = true;
         }
         return;
@@ -253,25 +252,25 @@ void ssi1_irq_handler(void)
         return;
     }
 
-    if (MAP_uDMAChannelModeGet(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT) == UDMA_MODE_STOP) {
+    if (udma_channel_mode_get(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT) == UDMA_MODE_STOP) {
         if (usb_data_tx_space() >= ET_STREAM_PKT_SIZE) {
             usb_data_tx_write(s_et.pkt_ping, ET_STREAM_PKT_SIZE);
         }
         s_et.pkt_ping[1] = s_et.pkt_seq++;
-        MAP_uDMAChannelTransferSet(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG, (void *)&SSI1->DR,
-            &s_et.pkt_ping[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
+        udma_channel_transfer_set(UDMA_CH24_SSI1RX | UDMA_PRI_SELECT, UDMA_MODE_PINGPONG,
+            (void *)&SSI_DR(BOARD_ET_SSI_BASE), &s_et.pkt_ping[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
     }
 
-    if (MAP_uDMAChannelModeGet(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
+    if (udma_channel_mode_get(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT) == UDMA_MODE_STOP) {
         if (usb_data_tx_space() >= ET_STREAM_PKT_SIZE) {
             usb_data_tx_write(s_et.pkt_pong, ET_STREAM_PKT_SIZE);
         }
         s_et.pkt_pong[1] = s_et.pkt_seq++;
-        MAP_uDMAChannelTransferSet(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG, (void *)&SSI1->DR,
-            &s_et.pkt_pong[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
+        udma_channel_transfer_set(UDMA_CH24_SSI1RX | UDMA_ALT_SELECT, UDMA_MODE_PINGPONG,
+            (void *)&SSI_DR(BOARD_ET_SSI_BASE), &s_et.pkt_pong[ET_STREAM_PKT_HEADER_SZ], ET_STREAM_PAYLOAD_BYTES);
     }
 
-    MAP_uDMAChannelEnable(UDMA_CH24_SSI1RX);
+    udma_channel_enable(UDMA_CH24_SSI1RX);
 }
 
 /* ---- Calibration Measurement Helpers ---- */
@@ -300,7 +299,7 @@ static int32_t et_measure_cal_point(uint16_t cal_idx)
             if ((uint32_t)(board_get_uptime_ms() - start_ms) >= 50U) {
                 break;
             }
-            __WFI();
+            cm_wfi();
         }
 
         et_dma_stop_all();
@@ -356,40 +355,36 @@ static void et_init_packet_headers(void)
 void et_hdr_init(void)
 {
     /* Enable and configure uDMA controller */
-    MAP_SysCtlPeripheralEnable(SYSCTL_PERIPH_UDMA);
-    while (!MAP_SysCtlPeripheralReady(SYSCTL_PERIPH_UDMA)) {
-    }
-    MAP_uDMAEnable();
-    MAP_uDMAControlBaseSet(s_et.udma_control_table);
+    sysctl_periph_enable_and_wait(PERIPH_DMA);
+    udma_enable();
+    udma_set_control_base(s_et.udma_control_table);
 
     /* Enable and configure SSI1 for ADS127L01 (SPI Mode 1, 8-bit, 15 MHz) */
-    MAP_SysCtlPeripheralEnable(BOARD_ET_SSI_PERIPH);
-    while (!MAP_SysCtlPeripheralReady(BOARD_ET_SSI_PERIPH)) {
-    }
+    sysctl_periph_enable_and_wait(BOARD_ET_SSI_PERIPH);
 
-    MAP_GPIOPinConfigure(GPIO_PB5_SSI1CLK);
-    MAP_GPIOPinConfigure(GPIO_PE4_SSI1XDAT0);
-    MAP_GPIOPinConfigure(GPIO_PE5_SSI1XDAT1);
-    MAP_GPIOPinTypeSSI(BOARD_ET_SCLK_PORT_BASE, BOARD_ET_SCLK_PIN);
-    MAP_GPIOPinTypeSSI(BOARD_ET_DATA_PORT_BASE, BOARD_ET_DIN_PIN | BOARD_ET_DOUT_PIN);
+    gpio_mode_setup(BOARD_ET_SCLK_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_ET_SCLK_PIN);
+    gpio_set_af(BOARD_ET_SCLK_PORT_BASE, GPIO_AF_PB5_SSI1CLK, BOARD_ET_SCLK_PIN);
+
+    gpio_mode_setup(BOARD_ET_DATA_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_ET_DIN_PIN | BOARD_ET_DOUT_PIN);
+    gpio_set_af(BOARD_ET_DATA_PORT_BASE, GPIO_AF_PE4_SSI1XDAT0, BOARD_ET_DIN_PIN | BOARD_ET_DOUT_PIN);
 
     /* Configure PB4 (ADS127L01 nDRDY) as falling-edge GPIO DMA trigger input */
-    MAP_GPIOPinTypeGPIOInput(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
-    MAP_GPIOIntTypeSet(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN, GPIO_FALLING_EDGE);
-    MAP_GPIOPadConfigSet(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN, GPIO_STRENGTH_8MA, GPIO_PIN_TYPE_STD_WPD);
+    gpio_mode_setup(BOARD_ET_DRDY_PORT_BASE, GPIO_MODE_INPUT, GPIO_PUPD_PULLDOWN, BOARD_ET_DRDY_PIN);
+    gpio_configure_trigger(BOARD_ET_DRDY_PORT_BASE, GPIO_TRIG_EDGE_FALL, BOARD_ET_DRDY_PIN);
 
-    MAP_SSIDisable(BOARD_ET_SSI_BASE);
-    MAP_SSIConfigSetExpClk(
-        BOARD_ET_SSI_BASE, board_get_sys_clock_hz(), SSI_FRF_MOTO_MODE_1, SSI_MODE_MASTER, ET_SSI_BITRATE_HZ, 8U);
+    ssi_disable(BOARD_ET_SSI_BASE);
+    ssi_set_clock_source(BOARD_ET_SSI_BASE, SSI_CC_CS_SYSCLK);
+    ssi_config(
+        BOARD_ET_SSI_BASE, board_get_sys_clock_hz(), SSI_PROTO_MOTO_MODE_1, SSI_MODE_MASTER, ET_SSI_BITRATE_HZ, 8U);
 
     /*
      * GPIOB (uDMA Ch5 TX trigger) has highest priority and never touches USB.
      * SSI1 and USB0 share the same priority so SSI1 cannot preempt USB0
      * mid-transfer when pushing completed 1030-byte frames to EP7 IN.
      */
-    NVIC_SetPriority(GPIOB_IRQn, ET_GPIOB_IRQ_PRIO);
-    NVIC_SetPriority(SSI1_IRQn, ET_STREAM_IRQ_PRIO);
-    NVIC_SetPriority(USB0_IRQn, ET_STREAM_IRQ_PRIO);
+    nvic_set_priority(NVIC_GPIOB_IRQ, BOARD_NVIC_PRIO(ET_GPIOB_IRQ_PRIO));
+    nvic_set_priority(NVIC_SSI1_IRQ, BOARD_NVIC_PRIO(ET_STREAM_IRQ_PRIO));
+    nvic_set_priority(NVIC_USB0_IRQ, BOARD_NVIC_PRIO(ET_STREAM_IRQ_PRIO));
 
     et_adc_reset_pulse();
     s_et.cfg_sample_freq = 48000U;

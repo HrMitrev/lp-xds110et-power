@@ -1,24 +1,27 @@
 /*
  * usb_device.c - MSP432E401Y USB0 High-Speed (USB3300 ULPI) device stack.
  *
- * Implements:
+ * Implements (using libopencm3 MSP432E4 USB/GPIO/SYSCTL/NVIC APIs):
  *   - USB3300-EZK ULPI pin mux, external 60 MHz clock, and HS PHY configuration
- *   - USB 2.0 Standard EP0 control transfer state machine + per-port CDC ACM
+ *   - USB 2.1 Standard EP0 control transfer state machine + per-port CDC ACM
  *   - Bulk 0 (OUT 0x02 / IN 0x83) XDS110 command ring buffers
  *   - Bulk 1 (OUT 0x06 / IN 0x87) 64 KiB EnergyTrace streaming ring buffer
  *   - CDC 0  (OUT 0x01 / IN 0x82 / INT 0x81) App UART ring buffers
  *   - CDC 1  (OUT 0x04 / IN 0x85 / INT 0x84) Aux/SWO UART ring buffers
+ *   - CMSIS-DAP v2 WinUSB Bulk (OUT 0x05 / IN 0x86) packet queues
  */
 
 #include "usb_device.h"
 
 #include <string.h>
 
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/nvic.h>
+#include <libopencm3/msp432/e4/gpio.h>
+#include <libopencm3/msp432/e4/systemcontrol.h>
+#include <libopencm3/msp432/e4/usb.h>
+
 #include "board_lp_xds110et.h"
-#include "driverlib/interrupt.h"
-#include "driverlib/rom.h"
-#include "driverlib/rom_map.h"
-#include "driverlib/usb.h"
 #include "usb_descriptors.h"
 
 /* Standard USB setup request codes */
@@ -181,8 +184,8 @@ typedef struct {
 
 static usb_device_state_t s_usb;
 
-static const uint32_t k_cdc_out_ep[USB_CDC_PORT_COUNT] = {USB_EP_1, USB_EP_4};
-static const uint32_t k_cdc_in_ep[USB_CDC_PORT_COUNT] = {USB_EP_2, USB_EP_5};
+static const uint8_t k_cdc_out_ep[USB_CDC_PORT_COUNT] = {1U, 4U};
+static const uint8_t k_cdc_in_ep[USB_CDC_PORT_COUNT] = {2U, 5U};
 static const uint32_t k_cdc_in_fifo_bytes[USB_CDC_PORT_COUNT] = {USB_CDC0_IN_FIFO_BYTES, USB_CDC1_IN_FIFO_BYTES};
 
 static void usb_state_init(void)
@@ -210,17 +213,17 @@ static void usb_state_init(void)
  */
 static inline uint32_t usb_crit_enter(void)
 {
-    uint32_t prev = __get_BASEPRI();
-    uint32_t mask = USB_IRQ_PRIO << (8U - __NVIC_PRIO_BITS);
+    uint32_t prev = cm_get_basepri();
+    uint32_t mask = BOARD_NVIC_PRIO(USB_IRQ_PRIO);
     if ((prev == 0U) || (mask < prev)) {
-        __set_BASEPRI(mask);
+        cm_set_basepri(mask);
     }
     return prev;
 }
 
 static inline void usb_crit_exit(uint32_t prev)
 {
-    __set_BASEPRI(prev);
+    cm_set_basepri(prev);
 }
 
 /* ---- Ring buffer helpers ---- */
@@ -327,81 +330,74 @@ static void usb_unpack_line_coding(const uint8_t raw[USB_CDC_LINE_CODING_LEN], u
 static void usb_init_ulpi_pins(void)
 {
     /* PB0 (USB0ID) and PB1 (USB0VBUS) as analog */
-    MAP_GPIOPinTypeUSBAnalog(GPIO_PORTB_BASE, GPIO_PIN_0 | GPIO_PIN_1);
+    gpio_mode_setup(GPIOB, GPIO_MODE_ANALOG, GPIO_PUPD_NONE, GPIO0 | GPIO1);
 
     /* PB2 (USB0STP) and PB3 (USB0CLK) */
-    MAP_GPIOPinConfigure(GPIO_PB2_USB0STP);
-    MAP_GPIOPinConfigure(GPIO_PB3_USB0CLK);
-    MAP_GPIOPinTypeUSBDigital(BOARD_ULPI_CTRL_PORT_BASE, BOARD_ULPI_STP_PIN | BOARD_ULPI_CLK_PIN);
-    MAP_GPIOPadConfigSet(
-        BOARD_ULPI_CTRL_PORT_BASE, BOARD_ULPI_STP_PIN | BOARD_ULPI_CLK_PIN, GPIO_STRENGTH_12MA, GPIO_PIN_TYPE_STD);
+    gpio_mode_setup(BOARD_ULPI_CTRL_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_ULPI_STP_PIN | BOARD_ULPI_CLK_PIN);
+    gpio_set_af(BOARD_ULPI_CTRL_PORT_BASE, GPIO_AF_PB2_USB0STP, BOARD_ULPI_STP_PIN | BOARD_ULPI_CLK_PIN);
+    gpio_set_output_options(BOARD_ULPI_CTRL_PORT_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_12MA, GPIO_SLEW_CTL_DISABLE,
+        BOARD_ULPI_STP_PIN | BOARD_ULPI_CLK_PIN);
 
     /* PP2 (USB0NXT), PP3 (USB0DIR), PP4 (USB0D7), PP5 (USB0D6) */
-    MAP_GPIOPinConfigure(GPIO_PP2_USB0NXT);
-    MAP_GPIOPinConfigure(GPIO_PP3_USB0DIR);
-    MAP_GPIOPinConfigure(GPIO_PP4_USB0D7);
-    MAP_GPIOPinConfigure(GPIO_PP5_USB0D6);
-    MAP_GPIOPinTypeUSBDigital(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_HI_PINS);
-    MAP_GPIOPadConfigSet(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_HI_PINS, GPIO_STRENGTH_12MA, GPIO_PIN_TYPE_STD);
+    gpio_mode_setup(BOARD_ULPI_DATA_HI_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_ULPI_HI_PINS);
+    gpio_set_af(BOARD_ULPI_DATA_HI_BASE, GPIO_AF_PP2_USB0NXT, BOARD_ULPI_HI_PINS);
+    gpio_set_output_options(
+        BOARD_ULPI_DATA_HI_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_12MA, GPIO_SLEW_CTL_DISABLE, BOARD_ULPI_HI_PINS);
 
     /* PL0..PL5 (USB0D0..USB0D5) */
-    MAP_GPIOPinConfigure(GPIO_PL0_USB0D0);
-    MAP_GPIOPinConfigure(GPIO_PL1_USB0D1);
-    MAP_GPIOPinConfigure(GPIO_PL2_USB0D2);
-    MAP_GPIOPinConfigure(GPIO_PL3_USB0D3);
-    MAP_GPIOPinConfigure(GPIO_PL4_USB0D4);
-    MAP_GPIOPinConfigure(GPIO_PL5_USB0D5);
-    MAP_GPIOPinTypeUSBDigital(BOARD_ULPI_DATA_LO_BASE, BOARD_ULPI_DATA_LO_PINS);
-    MAP_GPIOPadConfigSet(BOARD_ULPI_DATA_LO_BASE, BOARD_ULPI_DATA_LO_PINS, GPIO_STRENGTH_12MA, GPIO_PIN_TYPE_STD);
+    gpio_mode_setup(BOARD_ULPI_DATA_LO_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_ULPI_DATA_LO_PINS);
+    gpio_set_af(BOARD_ULPI_DATA_LO_BASE, GPIO_AF_PL0_USB0D0, BOARD_ULPI_DATA_LO_PINS);
+    gpio_set_output_options(
+        BOARD_ULPI_DATA_LO_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_12MA, GPIO_SLEW_CTL_DISABLE, BOARD_ULPI_DATA_LO_PINS);
 }
 
 static void usb_configure_endpoints(void)
 {
-    uint32_t mps = s_usb.bulk_mps;
-    uint32_t fifo_full = s_usb.high_speed ? USB_FIFO_SZ_512 : USB_FIFO_SZ_64;
-    uint32_t fifo_data_out = s_usb.high_speed ? USB_FIFO_SZ_256 : USB_FIFO_SZ_64;
+    uint16_t mps = s_usb.bulk_mps;
+    uint8_t fifo_full = s_usb.high_speed ? USB_FIFOSZ_512 : USB_FIFOSZ_64;
+    uint8_t fifo_data_out = s_usb.high_speed ? USB_FIFOSZ_256 : USB_FIFOSZ_64;
 
     /* CDC0 / CDC1 Interrupt IN (EP1 IN 0x81, EP4 IN 0x84) */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_1, USB_CDC_INT_MPS, USB_EP_MODE_INT | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_1, USB_FIFO_ADDR_CDC0_INT, USB_FIFO_SZ_16, USB_EP_DEV_IN);
+    usb_dev_ep_config(1U, USB_EP_DIR_IN, USB_EP_TYPE_INT, USB_CDC_INT_MPS);
+    usb_fifo_config(1U, USB_EP_DIR_IN, USB_FIFO_ADDR_CDC0_INT, USB_FIFOSZ_16, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_4, USB_CDC_INT_MPS, USB_EP_MODE_INT | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_4, USB_FIFO_ADDR_CDC1_INT, USB_FIFO_SZ_16, USB_EP_DEV_IN);
+    usb_dev_ep_config(4U, USB_EP_DIR_IN, USB_EP_TYPE_INT, USB_CDC_INT_MPS);
+    usb_fifo_config(4U, USB_EP_DIR_IN, USB_FIFO_ADDR_CDC1_INT, USB_FIFOSZ_16, false);
 
     /* Bulk 0 OUT (EP2, 0x02) & IN (EP3, 0x83) — XDS110 Command Port */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_2, mps, USB_EP_MODE_BULK | USB_EP_DEV_OUT);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_2, USB_FIFO_ADDR_CMD_OUT, fifo_full, USB_EP_DEV_OUT);
+    usb_dev_ep_config(2U, USB_EP_DIR_OUT, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(2U, USB_EP_DIR_OUT, USB_FIFO_ADDR_CMD_OUT, fifo_full, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_3, mps, USB_EP_MODE_BULK | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_3, USB_FIFO_ADDR_CMD_IN, fifo_full, USB_EP_DEV_IN);
+    usb_dev_ep_config(3U, USB_EP_DIR_IN, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(3U, USB_EP_DIR_IN, USB_FIFO_ADDR_CMD_IN, fifo_full, false);
 
     /* Bulk 1 OUT (EP6, 0x06) & IN (EP7, 0x87) — EnergyTrace Data Port */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_6, mps, USB_EP_MODE_BULK | USB_EP_DEV_OUT);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_6, USB_FIFO_ADDR_DATA_OUT, fifo_data_out, USB_EP_DEV_OUT);
+    usb_dev_ep_config(6U, USB_EP_DIR_OUT, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(6U, USB_EP_DIR_OUT, USB_FIFO_ADDR_DATA_OUT, fifo_data_out, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_7, mps, USB_EP_MODE_BULK | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_7, USB_FIFO_ADDR_DATA_IN, fifo_full, USB_EP_DEV_IN);
+    usb_dev_ep_config(7U, USB_EP_DIR_IN, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(7U, USB_EP_DIR_IN, USB_FIFO_ADDR_DATA_IN, fifo_full, false);
 
     /* CDC0 Bulk OUT (EP1, 0x01) & IN (EP2, 0x82) — Application UART / RTT */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_1, mps, USB_EP_MODE_BULK | USB_EP_DEV_OUT);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_1, USB_FIFO_ADDR_CDC0_OUT, fifo_full, USB_EP_DEV_OUT);
+    usb_dev_ep_config(1U, USB_EP_DIR_OUT, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(1U, USB_EP_DIR_OUT, USB_FIFO_ADDR_CDC0_OUT, fifo_full, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_2, mps, USB_EP_MODE_BULK | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_2, USB_FIFO_ADDR_CDC0_IN, USB_FIFO_SZ_64, USB_EP_DEV_IN);
+    usb_dev_ep_config(2U, USB_EP_DIR_IN, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(2U, USB_EP_DIR_IN, USB_FIFO_ADDR_CDC0_IN, USB_FIFOSZ_64, false);
 
     /* CDC1 Bulk OUT (EP4, 0x04) & IN (EP5, 0x85) — Black Magic GDB Server / Aux UART */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_4, mps, USB_EP_MODE_BULK | USB_EP_DEV_OUT);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_4, USB_FIFO_ADDR_CDC1_OUT, fifo_full, USB_EP_DEV_OUT);
+    usb_dev_ep_config(4U, USB_EP_DIR_OUT, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(4U, USB_EP_DIR_OUT, USB_FIFO_ADDR_CDC1_OUT, fifo_full, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_5, mps, USB_EP_MODE_BULK | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_5, USB_FIFO_ADDR_CDC1_IN, USB_FIFO_SZ_64, USB_EP_DEV_IN);
+    usb_dev_ep_config(5U, USB_EP_DIR_IN, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(5U, USB_EP_DIR_IN, USB_FIFO_ADDR_CDC1_IN, USB_FIFOSZ_64, false);
 
     /* CMSIS-DAP v2 WinUSB Bulk OUT (EP5, 0x05) & IN (EP6, 0x86) */
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_5, mps, USB_EP_MODE_BULK | USB_EP_DEV_OUT);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_5, USB_FIFO_ADDR_DAP_OUT, fifo_full, USB_EP_DEV_OUT);
+    usb_dev_ep_config(5U, USB_EP_DIR_OUT, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(5U, USB_EP_DIR_OUT, USB_FIFO_ADDR_DAP_OUT, fifo_full, false);
 
-    MAP_USBDevEndpointConfigSet(USB0_BASE, USB_EP_6, mps, USB_EP_MODE_BULK | USB_EP_DEV_IN);
-    MAP_USBFIFOConfigSet(USB0_BASE, USB_EP_6, USB_FIFO_ADDR_DAP_IN, fifo_full, USB_EP_DEV_IN);
+    usb_dev_ep_config(6U, USB_EP_DIR_IN, USB_EP_TYPE_BULK, mps);
+    usb_fifo_config(6U, USB_EP_DIR_IN, USB_FIFO_ADDR_DAP_IN, fifo_full, false);
 
     s_usb.cmd.tx_busy = false;
     s_usb.cmd.tx_need_zlp = false;
@@ -436,15 +432,15 @@ static void usb_kick_dap_in(void)
     s_usb.dap.tx_count--;
     s_usb.dap.tx_busy = true;
 
-    MAP_USBEndpointDataPut(USB0_BASE, USB_EP_6, s_usb.dap.tx_queue[tail].data, pkt_len);
-    MAP_USBEndpointDataSend(USB0_BASE, USB_EP_6, USB_TRANS_IN);
+    usb_ep_fifo_write(6U, s_usb.dap.tx_queue[tail].data, pkt_len);
+    usb_ep_tx_send(6U);
 }
 
 static void usb_handle_dap_out(void)
 {
-    uint32_t avail = MAP_USBEndpointDataAvail(USB0_BASE, USB_EP_5);
+    uint32_t avail = usb_ep_rx_avail(5U);
     if (avail == 0U) {
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_5, false);
+        usb_ep_rx_ack(5U);
         return;
     }
 
@@ -454,9 +450,8 @@ static void usb_handle_dap_out(void)
     }
 
     uint8_t head = s_usb.dap.rx_head;
-    uint32_t read_len = (avail > USB_DAP_MAX_PKT_SIZE) ? USB_DAP_MAX_PKT_SIZE : avail;
-    MAP_USBEndpointDataGet(USB0_BASE, USB_EP_5, s_usb.dap.rx_queue[head].data, &read_len);
-    MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_5, false);
+    uint32_t read_len = usb_ep_fifo_read(5U, s_usb.dap.rx_queue[head].data, USB_DAP_MAX_PKT_SIZE);
+    usb_ep_rx_ack(5U);
     s_usb.dap.rx_queue[head].len = (uint16_t)read_len;
 
     s_usb.dap.rx_head = (uint8_t)((head + 1U) % USB_DAP_QUEUE_DEPTH);
@@ -466,7 +461,7 @@ static void usb_handle_dap_out(void)
 /* ---- Bulk IN/OUT Pump Helpers ---- */
 
 static void usb_kick_bulk_in(
-    uint32_t ep, usb_ring_t *ring, volatile bool *busy_flag, volatile bool *need_zlp, uint32_t max_chunk)
+    uint8_t ep, usb_ring_t *ring, volatile bool *busy_flag, volatile bool *need_zlp, uint32_t max_chunk)
 {
     if (!s_usb.configured || *busy_flag) {
         return;
@@ -477,7 +472,7 @@ static void usb_kick_bulk_in(
         if ((need_zlp != NULL) && *need_zlp) {
             *need_zlp = false;
             *busy_flag = true;
-            MAP_USBEndpointDataSend(USB0_BASE, ep, USB_TRANS_IN);
+            usb_ep_tx_send(ep);
         }
         return;
     }
@@ -489,15 +484,15 @@ static void usb_kick_bulk_in(
     ring_pop(ring, pkt, chunk);
 
     *busy_flag = true;
-    MAP_USBEndpointDataPut(USB0_BASE, ep, pkt, chunk);
-    MAP_USBEndpointDataSend(USB0_BASE, ep, USB_TRANS_IN);
+    usb_ep_fifo_write(ep, pkt, chunk);
+    usb_ep_tx_send(ep);
 }
 
-static void usb_handle_bulk_out(uint32_t ep, usb_ring_t *ring)
+static void usb_handle_bulk_out(uint8_t ep, usb_ring_t *ring)
 {
-    uint32_t avail = MAP_USBEndpointDataAvail(USB0_BASE, ep);
+    uint32_t avail = usb_ep_rx_avail(ep);
     if (avail == 0U) {
-        MAP_USBDevEndpointDataAck(USB0_BASE, ep, false);
+        usb_ep_rx_ack(ep);
         return;
     }
 
@@ -507,9 +502,8 @@ static void usb_handle_bulk_out(uint32_t ep, usb_ring_t *ring)
     }
 
     uint8_t pkt[USB_BULK_MPS_HS];
-    uint32_t read_len = (avail > sizeof(pkt)) ? sizeof(pkt) : avail;
-    MAP_USBEndpointDataGet(USB0_BASE, ep, pkt, &read_len);
-    MAP_USBDevEndpointDataAck(USB0_BASE, ep, false);
+    uint32_t read_len = usb_ep_fifo_read(ep, pkt, sizeof(pkt));
+    usb_ep_rx_ack(ep);
     ring_push(ring, pkt, read_len);
 }
 
@@ -521,7 +515,7 @@ static void ep0_send_next_chunk(void)
     bool is_last = (s_usb.ep0.tx_rem < USB_EP0_MPS) || ((s_usb.ep0.tx_rem == USB_EP0_MPS) && !s_usb.ep0.tx_need_zlp);
 
     if (chunk > 0U) {
-        MAP_USBEndpointDataPut(USB0_BASE, USB_EP_0, (uint8_t *)s_usb.ep0.tx_ptr, chunk);
+        usb_ep_fifo_write(0U, s_usb.ep0.tx_ptr, chunk);
         s_usb.ep0.tx_ptr += chunk;
         s_usb.ep0.tx_rem = (uint16_t)(s_usb.ep0.tx_rem - chunk);
     }
@@ -529,10 +523,10 @@ static void ep0_send_next_chunk(void)
     if (is_last) {
         s_usb.ep0.state = EP0_STATE_IDLE;
         s_usb.ep0.tx_need_zlp = false;
-        MAP_USBEndpointDataSend(USB0_BASE, USB_EP_0, USB_TRANS_IN_LAST);
+        usb_ep0_send(true);
     } else {
         s_usb.ep0.state = EP0_STATE_TX_DATA;
-        MAP_USBEndpointDataSend(USB0_BASE, USB_EP_0, USB_TRANS_IN);
+        usb_ep0_send(false);
     }
 }
 
@@ -543,15 +537,14 @@ static void ep0_start_tx(const uint8_t *data, uint16_t data_len, uint16_t req_le
     s_usb.ep0.tx_rem = send_len;
     s_usb.ep0.tx_need_zlp = (send_len < req_len) && ((send_len % USB_EP0_MPS) == 0U);
 
-    MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, false);
+    usb_ep0_ack(false);
     ep0_send_next_chunk();
 }
 
 static void ep0_stall(void)
 {
     s_usb.ep0.state = EP0_STATE_IDLE;
-    MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, false);
-    MAP_USBDevEndpointStall(USB0_BASE, USB_EP_0, USB_EP_DEV_IN);
+    usb_ep0_stall();
 }
 
 static void ep0_handle_standard_request(const uint8_t setup[8])
@@ -574,25 +567,24 @@ static void ep0_handle_standard_request(const uint8_t setup[8])
     case USB_REQ_SET_FEATURE:
         if ((recipient == USB_REQ_RECIPIENT_EP) && (w_value == 0U)) {
             uint8_t ep_num = (uint8_t)(w_index & 0x0FU);
-            uint32_t ep_dir = ((w_index & 0x80U) != 0U) ? USB_EP_DEV_IN : USB_EP_DEV_OUT;
+            enum usb_ep_dir ep_dir = ((w_index & 0x80U) != 0U) ? USB_EP_DIR_IN : USB_EP_DIR_OUT;
             if ((ep_num >= 1U) && (ep_num <= 7U)) {
-                uint32_t ep_id = (uint32_t)ep_num << 4U;
                 if (b_request == USB_REQ_CLEAR_FEATURE) {
-                    MAP_USBDevEndpointStallClear(USB0_BASE, ep_id, ep_dir);
-                    MAP_USBEndpointDataToggleClear(USB0_BASE, ep_id, ep_dir);
+                    usb_dev_ep_stall_clear(ep_num, ep_dir);
+                    usb_ep_clear_data_toggle(ep_num, ep_dir);
                 } else {
-                    MAP_USBDevEndpointStall(USB0_BASE, ep_id, ep_dir);
+                    usb_dev_ep_stall(ep_num, ep_dir);
                 }
             }
         }
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+        usb_ep0_ack(true);
         s_usb.ep0.state = EP0_STATE_IDLE;
         break;
 
     case USB_REQ_SET_ADDRESS:
         s_usb.ep0.pending_addr = (uint8_t)(w_value & 0x7FU);
         s_usb.ep0.state = EP0_STATE_STATUS_SET_ADDR;
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+        usb_ep0_ack(true);
         break;
 
     case USB_REQ_GET_DESCRIPTOR: {
@@ -620,7 +612,7 @@ static void ep0_handle_standard_request(const uint8_t setup[8])
             if (s_usb.configured) {
                 usb_configure_endpoints();
             }
-            MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+            usb_ep0_ack(true);
             s_usb.ep0.state = EP0_STATE_IDLE;
         } else {
             ep0_stall();
@@ -633,7 +625,7 @@ static void ep0_handle_standard_request(const uint8_t setup[8])
         break;
 
     case USB_REQ_SET_INTERFACE:
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+        usb_ep0_ack(true);
         s_usb.ep0.state = EP0_STATE_IDLE;
         break;
 
@@ -670,9 +662,9 @@ static void ep0_handle_class_request(const uint8_t setup[8])
             s_usb.ep0.rx_cdc_port = cdc_port;
             s_usb.ep0.rx_rem = w_length;
             s_usb.ep0.state = EP0_STATE_RX_DATA;
-            MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, false);
+            usb_ep0_ack(false);
         } else {
-            MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+            usb_ep0_ack(true);
             s_usb.ep0.state = EP0_STATE_IDLE;
         }
         break;
@@ -681,12 +673,12 @@ static void ep0_handle_class_request(const uint8_t setup[8])
         if (usb_iface_to_cdc_port(w_index, &cdc_port)) {
             s_usb.cdc[cdc_port].ctrl_state = w_value;
         }
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+        usb_ep0_ack(true);
         s_usb.ep0.state = EP0_STATE_IDLE;
         break;
 
     case USB_CDC_SEND_BREAK:
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, true);
+        usb_ep0_ack(true);
         s_usb.ep0.state = EP0_STATE_IDLE;
         break;
 
@@ -718,20 +710,20 @@ static void ep0_handle_vendor_request(const uint8_t setup[8])
 
 static void ep0_handle_interrupt(void)
 {
-    uint32_t ep0_status = MAP_USBEndpointStatus(USB0_BASE, USB_EP_0);
+    uint8_t ep0_status = usb_ep0_get_status();
 
-    if ((ep0_status & USB_DEV_EP0_SENT_STALL) != 0U) {
-        MAP_USBDevEndpointStatusClear(USB0_BASE, USB_EP_0, USB_DEV_EP0_SENT_STALL);
+    if ((ep0_status & USB_CSRL0_STALLED) != 0U) {
+        usb_ep0_clear_status(USB_CSRL0_STALLED);
         s_usb.ep0.state = EP0_STATE_IDLE;
     }
 
-    if ((ep0_status & USB_DEV_EP0_SETUP_END) != 0U) {
-        MAP_USBDevEndpointStatusClear(USB0_BASE, USB_EP_0, USB_DEV_EP0_SETUP_END);
+    if ((ep0_status & USB_CSRL0_SETEND) != 0U) {
+        usb_ep0_clear_status(USB_CSRL0_SETEND);
         s_usb.ep0.state = EP0_STATE_IDLE;
     }
 
     if (s_usb.ep0.state == EP0_STATE_STATUS_SET_ADDR) {
-        MAP_USBDevAddrSet(USB0_BASE, s_usb.ep0.pending_addr);
+        usb_dev_set_address(s_usb.ep0.pending_addr);
         s_usb.ep0.state = EP0_STATE_IDLE;
         return;
     }
@@ -741,13 +733,12 @@ static void ep0_handle_interrupt(void)
         return;
     }
 
-    if ((ep0_status & USB_DEV_EP0_OUT_PKTRDY) == 0U) {
+    if ((ep0_status & USB_CSRL0_RXRDY) == 0U) {
         return;
     }
 
     if (s_usb.ep0.state == EP0_STATE_RX_DATA) {
-        uint32_t got = sizeof(s_usb.ep0.rx_scratch);
-        MAP_USBEndpointDataGet(USB0_BASE, USB_EP_0, s_usb.ep0.rx_scratch, &got);
+        uint32_t got = usb_ep_fifo_read(0U, s_usb.ep0.rx_scratch, sizeof(s_usb.ep0.rx_scratch));
         if ((got >= USB_CDC_LINE_CODING_LEN) && (s_usb.ep0.rx_rem >= USB_CDC_LINE_CODING_LEN) &&
             (s_usb.ep0.rx_cdc_port < USB_CDC_PORT_COUNT)) {
             usb_unpack_line_coding(s_usb.ep0.rx_scratch, &s_usb.cdc[s_usb.ep0.rx_cdc_port].coding);
@@ -758,14 +749,13 @@ static void ep0_handle_interrupt(void)
         if (is_last) {
             s_usb.ep0.state = EP0_STATE_IDLE;
         }
-        MAP_USBDevEndpointDataAck(USB0_BASE, USB_EP_0, is_last);
+        usb_ep0_ack(is_last);
         return;
     }
 
     /* Fresh 8-byte SETUP packet */
     uint8_t setup[8];
-    uint32_t setup_len = sizeof(setup);
-    MAP_USBEndpointDataGet(USB0_BASE, USB_EP_0, setup, &setup_len);
+    uint32_t setup_len = usb_ep_fifo_read(0U, setup, sizeof(setup));
     if (setup_len != sizeof(setup)) {
         ep0_stall();
         return;
@@ -783,14 +773,15 @@ static void ep0_handle_interrupt(void)
     }
 }
 
-/* ---- USB0 Hardware Interrupt Handler (Vector 58 / IRQ 42) ---- */
+/* ---- USB0 Hardware Interrupt Handler (IRQ 42) ---- */
 
-void usb0_irq_handler(void)
+void usb0_isr(void)
 {
-    uint32_t ctrl_status = MAP_USBIntStatusControl(USB0_BASE);
-    uint32_t ep_status = MAP_USBIntStatusEndpoint(USB0_BASE);
+    uint8_t ctrl_status = usb_get_control_interrupt_status();
+    uint16_t tx_status = usb_get_tx_interrupt_status();
+    uint16_t rx_status = usb_get_rx_interrupt_status();
 
-    if ((ctrl_status & USB_INTCTRL_RESET) != 0U) {
+    if ((ctrl_status & USB_INT_RESET) != 0U) {
         s_usb.configured = false;
         s_usb.ep0.state = EP0_STATE_IDLE;
         s_usb.ep0.pending_addr = 0U;
@@ -812,12 +803,12 @@ void usb0_irq_handler(void)
         ring_reset(&s_usb.cdc[1].tx_ring);
         dap_queues_reset();
 
-        s_usb.high_speed = (MAP_USBDevSpeedGet(USB0_BASE) == USB_HIGH_SPEED);
+        s_usb.high_speed = usb_is_high_speed();
         s_usb.bulk_mps = s_usb.high_speed ? USB_BULK_MPS_HS : USB_BULK_MPS_FS;
         usb_descriptors_set_speed(s_usb.high_speed);
     }
 
-    if ((ctrl_status & USB_INTCTRL_DISCONNECT) != 0U) {
+    if ((ctrl_status & USB_INT_DISCON) != 0U) {
         s_usb.configured = false;
         s_usb.cmd.tx_busy = false;
         s_usb.data.tx_busy = false;
@@ -828,59 +819,58 @@ void usb0_irq_handler(void)
         dap_queues_reset();
     }
 
-    if ((ep_status & USB_INTEP_0) != 0U) {
+    if ((tx_status & USB_EP_BIT(0)) != 0U) {
         ep0_handle_interrupt();
     }
 
     /* Bulk 0 — XDS110 Command (OUT 0x02 / IN 0x83) */
-    if ((ep_status & USB_INTEP_DEV_OUT_2) != 0U) {
-        usb_handle_bulk_out(USB_EP_2, &s_usb.cmd.rx_ring);
+    if ((rx_status & USB_EP_BIT(2)) != 0U) {
+        usb_handle_bulk_out(2U, &s_usb.cmd.rx_ring);
     }
 
-    if ((ep_status & USB_INTEP_DEV_IN_3) != 0U) {
+    if ((tx_status & USB_EP_BIT(3)) != 0U) {
         s_usb.cmd.tx_busy = false;
-        usb_kick_bulk_in(
-            USB_EP_3, &s_usb.cmd.tx_ring, &s_usb.cmd.tx_busy, &s_usb.cmd.tx_need_zlp, USB_CMD_IN_FIFO_BYTES);
+        usb_kick_bulk_in(3U, &s_usb.cmd.tx_ring, &s_usb.cmd.tx_busy, &s_usb.cmd.tx_need_zlp, USB_CMD_IN_FIFO_BYTES);
     }
 
     /* Bulk 1 — EnergyTrace Data (OUT 0x06 / IN 0x87) */
-    if ((ep_status & USB_INTEP_DEV_OUT_6) != 0U) {
-        usb_handle_bulk_out(USB_EP_6, &s_usb.data.rx_ring);
+    if ((rx_status & USB_EP_BIT(6)) != 0U) {
+        usb_handle_bulk_out(6U, &s_usb.data.rx_ring);
     }
 
-    if ((ep_status & USB_INTEP_DEV_IN_7) != 0U) {
+    if ((tx_status & USB_EP_BIT(7)) != 0U) {
         s_usb.data.tx_busy = false;
-        usb_kick_bulk_in(USB_EP_7, &s_usb.data.tx_ring, &s_usb.data.tx_busy, NULL, USB_BULK_MPS_HS);
+        usb_kick_bulk_in(7U, &s_usb.data.tx_ring, &s_usb.data.tx_busy, NULL, USB_BULK_MPS_HS);
     }
 
     /* CDC 0 — App UART (OUT 0x01 / IN 0x82) */
-    if ((ep_status & USB_INTEP_DEV_OUT_1) != 0U) {
-        usb_handle_bulk_out(USB_EP_1, &s_usb.cdc[USB_CDC_PORT_APP].rx_ring);
+    if ((rx_status & USB_EP_BIT(1)) != 0U) {
+        usb_handle_bulk_out(1U, &s_usb.cdc[USB_CDC_PORT_APP].rx_ring);
     }
 
-    if ((ep_status & USB_INTEP_DEV_IN_2) != 0U) {
+    if ((tx_status & USB_EP_BIT(2)) != 0U) {
         s_usb.cdc[USB_CDC_PORT_APP].tx_busy = false;
-        usb_kick_bulk_in(USB_EP_2, &s_usb.cdc[USB_CDC_PORT_APP].tx_ring, &s_usb.cdc[USB_CDC_PORT_APP].tx_busy, NULL,
+        usb_kick_bulk_in(2U, &s_usb.cdc[USB_CDC_PORT_APP].tx_ring, &s_usb.cdc[USB_CDC_PORT_APP].tx_busy, NULL,
             USB_CDC0_IN_FIFO_BYTES);
     }
 
     /* CDC 1 — Aux / SWO UART (OUT 0x04 / IN 0x85) */
-    if ((ep_status & USB_INTEP_DEV_OUT_4) != 0U) {
-        usb_handle_bulk_out(USB_EP_4, &s_usb.cdc[USB_CDC_PORT_AUX].rx_ring);
+    if ((rx_status & USB_EP_BIT(4)) != 0U) {
+        usb_handle_bulk_out(4U, &s_usb.cdc[USB_CDC_PORT_AUX].rx_ring);
     }
 
-    if ((ep_status & USB_INTEP_DEV_IN_5) != 0U) {
+    if ((tx_status & USB_EP_BIT(5)) != 0U) {
         s_usb.cdc[USB_CDC_PORT_AUX].tx_busy = false;
-        usb_kick_bulk_in(USB_EP_5, &s_usb.cdc[USB_CDC_PORT_AUX].tx_ring, &s_usb.cdc[USB_CDC_PORT_AUX].tx_busy, NULL,
+        usb_kick_bulk_in(5U, &s_usb.cdc[USB_CDC_PORT_AUX].tx_ring, &s_usb.cdc[USB_CDC_PORT_AUX].tx_busy, NULL,
             USB_CDC1_IN_FIFO_BYTES);
     }
 
     /* CMSIS-DAP v2 WinUSB Bulk (OUT 0x05 / IN 0x86) */
-    if ((ep_status & USB_INTEP_DEV_OUT_5) != 0U) {
+    if ((rx_status & USB_EP_BIT(5)) != 0U) {
         usb_handle_dap_out();
     }
 
-    if ((ep_status & USB_INTEP_DEV_IN_6) != 0U) {
+    if ((tx_status & USB_EP_BIT(6)) != 0U) {
         s_usb.dap.tx_busy = false;
         usb_kick_dap_in();
     }
@@ -896,58 +886,55 @@ void usb_device_init(const uint8_t fw_version[4])
     board_read_serial(serial);
     usb_descriptors_init(fw_version, serial);
 
-    MAP_SysCtlPeripheralReset(SYSCTL_PERIPH_USB0);
-    MAP_SysCtlPeripheralEnable(SYSCTL_PERIPH_USB0);
-    while (!MAP_SysCtlPeripheralReady(SYSCTL_PERIPH_USB0)) {
-    }
+    sysctl_periph_reset_pulse(PERIPH_USB0);
+    sysctl_periph_enable_and_wait(PERIPH_USB0);
 
     if (board_has_ulpi_phy()) {
         usb_init_ulpi_pins();
 
         /* USB3300-EZK supplies external 60 MHz ULPI clock on PB3 */
-        MAP_USBClockEnable(USB0_BASE, 1U, USB_CLOCK_EXTERNAL);
-        MAP_USBULPIEnable(USB0_BASE);
+        usb_clock_enable(1U, USB_CLOCK_EXTERNAL);
+        usb_ulpi_enable();
 
         /* Configure USB3300 PHY for 8-bit SDR High-Speed mode */
-        uint8_t func_ctrl = MAP_USBULPIRegRead(USB0_BASE, ULPI_REG_FUNC_CTRL);
-        MAP_USBULPIRegWrite(USB0_BASE, ULPI_REG_FUNC_CTRL, (uint8_t)(func_ctrl & 0xFCU));
+        uint8_t func_ctrl = usb_ulpi_reg_read(ULPI_REG_FUNC_CTRL);
+        usb_ulpi_reg_write(ULPI_REG_FUNC_CTRL, (uint8_t)(func_ctrl & 0xFCU));
 
-        uint8_t if_ctrl = MAP_USBULPIRegRead(USB0_BASE, ULPI_REG_IF_CTRL);
-        MAP_USBULPIRegWrite(USB0_BASE, ULPI_REG_IF_CTRL, (uint8_t)(if_ctrl & 0x8FU));
+        uint8_t if_ctrl = usb_ulpi_reg_read(ULPI_REG_IF_CTRL);
+        usb_ulpi_reg_write(ULPI_REG_IF_CTRL, (uint8_t)(if_ctrl & 0x8FU));
 
-        MAP_USBHighSpeed(USB0_BASE, true);
+        usb_set_high_speed(true);
     } else {
         /* Fallback for boards without external ULPI PHY: 480 MHz VCO / 8 = 60 MHz */
-        MAP_GPIOPinTypeUSBAnalog(GPIO_PORTL_BASE, GPIO_PIN_6 | GPIO_PIN_7);
-        MAP_USBClockEnable(USB0_BASE, 8U, USB_CLOCK_INTERNAL);
-        MAP_USBULPIDisable(USB0_BASE);
-        MAP_USBHighSpeed(USB0_BASE, false);
+        gpio_mode_setup(GPIOL, GPIO_MODE_ANALOG, GPIO_PUPD_NONE, GPIO6 | GPIO7);
+        usb_clock_enable(8U, USB_CLOCK_INTERNAL);
+        usb_ulpi_disable();
+        usb_set_high_speed(false);
     }
 
-    MAP_USBDevMode(USB0_BASE);
+    usb_set_device_mode();
 
     /* Clear any stale status before enabling interrupts */
-    (void)MAP_USBIntStatusControl(USB0_BASE);
-    (void)MAP_USBIntStatusEndpoint(USB0_BASE);
+    (void)usb_get_control_interrupt_status();
+    (void)usb_get_tx_interrupt_status();
+    (void)usb_get_rx_interrupt_status();
 
-    MAP_USBIntEnableControl(
-        USB0_BASE, USB_INTCTRL_RESET | USB_INTCTRL_DISCONNECT | USB_INTCTRL_SUSPEND | USB_INTCTRL_RESUME);
-    MAP_USBIntEnableEndpoint(USB0_BASE,
-        USB_INTEP_0 | USB_INTEP_DEV_OUT_1 | USB_INTEP_DEV_IN_2 | USB_INTEP_DEV_OUT_2 | USB_INTEP_DEV_IN_3 |
-            USB_INTEP_DEV_OUT_4 | USB_INTEP_DEV_IN_5 | USB_INTEP_DEV_OUT_5 | USB_INTEP_DEV_OUT_6 | USB_INTEP_DEV_IN_6 |
-            USB_INTEP_DEV_IN_7);
+    usb_enable_control_interrupts(USB_INT_RESET | USB_INT_DISCON | USB_INT_SUSPEND | USB_INT_RESUME);
+    usb_enable_endpoint_interrupts(
+        (uint16_t)(USB_EP_BIT(0) | USB_EP_BIT(2) | USB_EP_BIT(3) | USB_EP_BIT(5) | USB_EP_BIT(6) | USB_EP_BIT(7)),
+        (uint16_t)(USB_EP_BIT(1) | USB_EP_BIT(2) | USB_EP_BIT(4) | USB_EP_BIT(5) | USB_EP_BIT(6)));
 
-    NVIC_SetPriority(USB0_IRQn, USB_IRQ_PRIO);
-    NVIC_ClearPendingIRQ(USB0_IRQn);
-    NVIC_EnableIRQ(USB0_IRQn);
+    nvic_set_priority(NVIC_USB0_IRQ, BOARD_NVIC_PRIO(USB_IRQ_PRIO));
+    nvic_clear_pending_irq(NVIC_USB0_IRQ);
+    nvic_enable_irq(NVIC_USB0_IRQ);
 
-    MAP_USBDevConnect(USB0_BASE);
+    usb_dev_connect();
 }
 
 void usb_device_disconnect(void)
 {
-    NVIC_DisableIRQ(USB0_IRQn);
-    MAP_USBDevDisconnect(USB0_BASE);
+    nvic_disable_irq(NVIC_USB0_IRQ);
+    usb_dev_disconnect();
     s_usb.configured = false;
     s_usb.cmd.tx_busy = false;
     s_usb.data.tx_busy = false;
@@ -983,8 +970,8 @@ uint32_t usb_cmd_rx_read(uint8_t *dst, uint32_t len)
     uint32_t crit = usb_crit_enter();
     uint32_t got = ring_pop(&s_usb.cmd.rx_ring, dst, len);
     /* Drain any packet held by NAK back-pressure now that space freed up */
-    if (MAP_USBEndpointDataAvail(USB0_BASE, USB_EP_2) > 0U) {
-        usb_handle_bulk_out(USB_EP_2, &s_usb.cmd.rx_ring);
+    if (usb_ep_rx_avail(2U) > 0U) {
+        usb_handle_bulk_out(2U, &s_usb.cmd.rx_ring);
     }
     usb_crit_exit(crit);
     return got;
@@ -1009,7 +996,7 @@ uint32_t usb_cmd_tx_write(const uint8_t *src, uint32_t len)
     if ((written > 0U) && (USB_CMD_IN_FIFO_BYTES >= s_usb.bulk_mps) && ((written % s_usb.bulk_mps) == 0U)) {
         s_usb.cmd.tx_need_zlp = true;
     }
-    usb_kick_bulk_in(USB_EP_3, &s_usb.cmd.tx_ring, &s_usb.cmd.tx_busy, &s_usb.cmd.tx_need_zlp, USB_CMD_IN_FIFO_BYTES);
+    usb_kick_bulk_in(3U, &s_usb.cmd.tx_ring, &s_usb.cmd.tx_busy, &s_usb.cmd.tx_need_zlp, USB_CMD_IN_FIFO_BYTES);
     usb_crit_exit(crit);
     return written;
 }
@@ -1023,8 +1010,8 @@ uint32_t usb_data_rx_read(uint8_t *dst, uint32_t len)
 {
     uint32_t crit = usb_crit_enter();
     uint32_t got = ring_pop(&s_usb.data.rx_ring, dst, len);
-    if (MAP_USBEndpointDataAvail(USB0_BASE, USB_EP_6) > 0U) {
-        usb_handle_bulk_out(USB_EP_6, &s_usb.data.rx_ring);
+    if (usb_ep_rx_avail(6U) > 0U) {
+        usb_handle_bulk_out(6U, &s_usb.data.rx_ring);
     }
     usb_crit_exit(crit);
     return got;
@@ -1039,7 +1026,7 @@ uint32_t usb_data_tx_write(const uint8_t *src, uint32_t len)
 {
     uint32_t crit = usb_crit_enter();
     uint32_t written = ring_push(&s_usb.data.tx_ring, src, len);
-    usb_kick_bulk_in(USB_EP_7, &s_usb.data.tx_ring, &s_usb.data.tx_busy, NULL, USB_BULK_MPS_HS);
+    usb_kick_bulk_in(7U, &s_usb.data.tx_ring, &s_usb.data.tx_busy, NULL, USB_BULK_MPS_HS);
     usb_crit_exit(crit);
     return written;
 }
@@ -1074,8 +1061,8 @@ uint32_t usb_cdc_rx_read(uint8_t port, uint8_t *dst, uint32_t len)
     }
     uint32_t crit = usb_crit_enter();
     uint32_t got = ring_pop(&s_usb.cdc[port].rx_ring, dst, len);
-    uint32_t ep = k_cdc_out_ep[port];
-    if (MAP_USBEndpointDataAvail(USB0_BASE, ep) > 0U) {
+    uint8_t ep = k_cdc_out_ep[port];
+    if (usb_ep_rx_avail(ep) > 0U) {
         usb_handle_bulk_out(ep, &s_usb.cdc[port].rx_ring);
     }
     usb_crit_exit(crit);
@@ -1089,12 +1076,11 @@ void usb_cdc_rx_flush(uint8_t port)
     }
     uint32_t crit = usb_crit_enter();
     ring_reset(&s_usb.cdc[port].rx_ring);
-    uint32_t ep = k_cdc_out_ep[port];
-    if (MAP_USBEndpointDataAvail(USB0_BASE, ep) > 0U) {
+    uint8_t ep = k_cdc_out_ep[port];
+    if (usb_ep_rx_avail(ep) > 0U) {
         uint8_t discard[USB_BULK_MPS_HS];
-        uint32_t len = sizeof(discard);
-        MAP_USBEndpointDataGet(USB0_BASE, ep, discard, &len);
-        MAP_USBDevEndpointDataAck(USB0_BASE, ep, false);
+        (void)usb_ep_fifo_read(ep, discard, sizeof(discard));
+        usb_ep_rx_ack(ep);
     }
     usb_crit_exit(crit);
 }
@@ -1191,7 +1177,7 @@ uint16_t usb_dap_rx_pop(uint8_t *out_pkt, uint16_t max_len)
     s_usb.dap.rx_count--;
 
     /* Drain any DAP Bulk OUT packet held in hardware FIFO by NAK back-pressure */
-    if (MAP_USBEndpointDataAvail(USB0_BASE, USB_EP_5) > 0U) {
+    if (usb_ep_rx_avail(5U) > 0U) {
         usb_handle_dap_out();
     }
 

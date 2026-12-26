@@ -1,5 +1,5 @@
 /*
- * Linker script for TI MSP432E401Y on XDS110 / LP-XDS110ET
+ * Linker script for TI MSP432E401Y on XDS110 / LP-XDS110ET (libopencm3)
  *
  * Memory Map:
  *   0x00000000 - 0x00003FFF (16 KB)  : Bootloader (DFU ROM/Flash bootloader)
@@ -15,20 +15,22 @@ MEMORY
 }
 
 /* Initial stack pointer at top of SRAM (0x20040000) */
-__stack_top = ORIGIN(SRAM) + LENGTH(SRAM);
+PROVIDE(_stack = ORIGIN(SRAM) + LENGTH(SRAM));
+__stack_top = _stack;
 
 /* Preserved TI USB DFU bootloader forced-update entry vector (SVCall slot @ 0x2C) */
 PROVIDE(__dfu_bootloader_entry_vec = 0x0000002C);
 
-ENTRY(reset_isr)
+EXTERN(vector_table)
+ENTRY(reset_handler)
 
 SECTIONS
 {
     /* The interrupt vector table is placed at the start of application flash */
-    .intvecs :
+    .vectors :
     {
-        KEEP(*(.intvecs))
         KEEP(*(.vectors))
+        KEEP(*(.intvecs))
     } > FLASH
 
     /* Program code and read-only data */
@@ -46,6 +48,32 @@ SECTIONS
         _etext = .;
     } > FLASH
 
+    .preinit_array :
+    {
+        . = ALIGN(4);
+        __preinit_array_start = .;
+        KEEP (*(.preinit_array*))
+        __preinit_array_end = .;
+    } > FLASH
+
+    .init_array :
+    {
+        . = ALIGN(4);
+        __init_array_start = .;
+        KEEP (*(SORT(.init_array.*)))
+        KEEP (*(.init_array*))
+        __init_array_end = .;
+    } > FLASH
+
+    .fini_array :
+    {
+        . = ALIGN(4);
+        __fini_array_start = .;
+        KEEP (*(.fini_array*))
+        KEEP (*(SORT(.fini_array.*)))
+        __fini_array_end = .;
+    } > FLASH
+
     .ARM.extab : { *(.ARM.extab* .gnu.linkonce.armextab.*) } > FLASH
     .ARM : {
         __exidx_start = .;
@@ -57,14 +85,16 @@ SECTIONS
     .data :
     {
         . = ALIGN(4);
+        _data = .;
         __data_start__ = .;
         _sdata = .;
         *(.data*)
         . = ALIGN(4);
-        __data_end__ = .;
         _edata = .;
+        __data_end__ = .;
     } > SRAM AT> FLASH
 
+    _data_loadaddr = LOADADDR(.data);
     __data_load__ = LOADADDR(.data);
     _sidata = LOADADDR(.data);
 
@@ -77,8 +107,8 @@ SECTIONS
         *(.bss*)
         *(COMMON)
         . = ALIGN(4);
-        __bss_end__ = .;
         _ebss = .;
+        __bss_end__ = .;
     } > SRAM
 
     /* Uninitialized section preserved across warm resets (e.g., DFU double-reset cookie) */

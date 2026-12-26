@@ -1,13 +1,13 @@
 /*
  * cdc_uart.c - LP-XDS110ET USB CDC ACM <-> UART0 / UART7 hardware bridge.
  *
- * Uses MSP432E4 DriverLib (MAP_UART*) exclusively:
+ * Uses libopencm3 MSP432E4 UART APIs exclusively:
  *   - UART0 (PA0 = XDS_RX, PA1 = XDS_TX) <-> CDC 0 (App UART, full-duplex)
  *   - UART7 (PC4 = XDS_SWO, RX-only)     <-> CDC 1 (Aux / SWO UART)
  *
- * Interrupts (UART0_IRQn, UART7_IRQn) run at priority 1 (same as GPIOB, above
- * SSI1/USB0 = 2) because each ISR only drains/fills the 16-byte UART FIFO into
- * local lock-free rings (< 1 us) without touching USB0 or SSI1, preventing
+ * Interrupts (NVIC_UART0_IRQ, NVIC_UART7_IRQ) run at priority 1 (same as GPIOB,
+ * above SSI1/USB0 = 2) because each ISR only drains/fills the 16-byte UART FIFO
+ * into local lock-free rings (< 1 us) without touching USB0 or SSI1, preventing
  * high-baud RX FIFO overruns during 256 kS/s EnergyTrace USB transfers.
  */
 
@@ -15,15 +15,14 @@
 
 #include <stdint.h>
 
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/nvic.h>
+#include <libopencm3/msp432/e4/gpio.h>
+#include <libopencm3/msp432/e4/systemcontrol.h>
+#include <libopencm3/msp432/e4/uart.h>
+
 #include "bmp/bmp_mode.h"
 #include "board_lp_xds110et.h"
-#include "driverlib/gpio.h"
-#include "driverlib/interrupt.h"
-#include "driverlib/pin_map.h"
-#include "driverlib/rom.h"
-#include "driverlib/rom_map.h"
-#include "driverlib/sysctl.h"
-#include "driverlib/uart.h"
 #include "usb/usb_device.h"
 
 /* Power-of-two ring buffer sizes */
@@ -46,17 +45,17 @@
  */
 static inline uint32_t uart_crit_enter(void)
 {
-    uint32_t prev = __get_BASEPRI();
-    uint32_t mask = CDC_UART_IRQ_PRIO << (8U - __NVIC_PRIO_BITS);
+    uint32_t prev = cm_get_basepri();
+    uint32_t mask = BOARD_NVIC_PRIO(CDC_UART_IRQ_PRIO);
     if ((prev == 0U) || (mask < prev)) {
-        __set_BASEPRI(mask);
+        cm_set_basepri(mask);
     }
     return prev;
 }
 
 static inline void uart_crit_exit(uint32_t prev)
 {
-    __set_BASEPRI(prev);
+    cm_set_basepri(prev);
 }
 
 typedef struct {
@@ -76,7 +75,7 @@ typedef struct {
 static cdc_uart_state_t s_uart;
 
 static const uint32_t k_uart_bases[USB_CDC_PORT_COUNT] = {BOARD_APP_UART_BASE, BOARD_AUX_UART_BASE};
-static const IRQn_Type k_uart_irqs[USB_CDC_PORT_COUNT] = {UART0_IRQn, UART7_IRQn};
+static const uint8_t k_uart_irqs[USB_CDC_PORT_COUNT] = {NVIC_UART0_IRQ, NVIC_UART7_IRQ};
 
 /* ---- Lock-Free Single-Byte / Block Ring Helpers ---- */
 
@@ -132,52 +131,21 @@ static uint32_t uart_ring_pop_chunk(uart_ring_t *ring, uint8_t *dst, uint32_t ma
 
 /* ---- UART Hardware Configuration ---- */
 
-static uint32_t cdc_coding_to_uart_config(const usb_cdc_line_coding_t *coding)
+static enum uart_parity cdc_coding_to_parity(uint8_t parity)
 {
-    uint32_t cfg = 0U;
-
-    switch (coding->data_bits) {
-    case 5U:
-        cfg |= UART_CONFIG_WLEN_5;
-        break;
-    case 6U:
-        cfg |= UART_CONFIG_WLEN_6;
-        break;
-    case 7U:
-        cfg |= UART_CONFIG_WLEN_7;
-        break;
-    case 8U:
-    default:
-        cfg |= UART_CONFIG_WLEN_8;
-        break;
-    }
-
-    if (coding->stop_bits == 2U) {
-        cfg |= UART_CONFIG_STOP_TWO;
-    } else {
-        cfg |= UART_CONFIG_STOP_ONE;
-    }
-
-    switch (coding->parity) {
+    switch (parity) {
     case 1U:
-        cfg |= UART_CONFIG_PAR_ODD;
-        break;
+        return UART_PARITY_ODD;
     case 2U:
-        cfg |= UART_CONFIG_PAR_EVEN;
-        break;
+        return UART_PARITY_EVEN;
     case 3U:
-        cfg |= UART_CONFIG_PAR_ONE;
-        break;
+        return UART_PARITY_ONE;
     case 4U:
-        cfg |= UART_CONFIG_PAR_ZERO;
-        break;
+        return UART_PARITY_ZERO;
     case 0U:
     default:
-        cfg |= UART_CONFIG_PAR_NONE;
-        break;
+        return UART_PARITY_NONE;
     }
-
-    return cfg;
 }
 
 static uint32_t cdc_clamp_baud(uint32_t baud)
@@ -196,9 +164,9 @@ static uint32_t cdc_clamp_baud(uint32_t baud)
 
 static void uart0_tx_fill_fifo(void)
 {
-    while ((uart_ring_used(&s_uart.tx0_ring) > 0U) && MAP_UARTSpaceAvail(BOARD_APP_UART_BASE)) {
+    while ((uart_ring_used(&s_uart.tx0_ring) > 0U) && !uart_is_tx_fifo_full(BOARD_APP_UART_BASE)) {
         uint8_t ch = uart_ring_pop_byte(&s_uart.tx0_ring);
-        MAP_UARTCharPutNonBlocking(BOARD_APP_UART_BASE, ch);
+        uart_send(BOARD_APP_UART_BASE, ch);
     }
 }
 
@@ -209,49 +177,48 @@ static void cdc_uart_apply_line_coding(uint8_t port, const usb_cdc_line_coding_t
     }
 
     uint32_t base = k_uart_bases[port];
-    IRQn_Type irqn = k_uart_irqs[port];
+    uint8_t irqn = k_uart_irqs[port];
     uint32_t baud = cdc_clamp_baud(coding->baud_rate);
-    uint32_t cfg = cdc_coding_to_uart_config(coding);
+    uint8_t databits = ((coding->data_bits >= 5U) && (coding->data_bits <= 8U)) ? coding->data_bits : 8U;
+    uint8_t stopbits = (coding->stop_bits == 2U) ? 2U : 1U;
+    enum uart_parity parity = cdc_coding_to_parity(coding->parity);
 
-    NVIC_DisableIRQ(irqn);
+    nvic_disable_irq(irqn);
 
-    MAP_UARTConfigSetExpClk(base, board_get_sys_clock_hz(), baud, cfg);
-    MAP_UARTFIFOLevelSet(base, UART_FIFO_TX2_8, UART_FIFO_RX2_8);
-    MAP_UARTTxIntModeSet(base, UART_TXINT_MODE_FIFO);
-    MAP_UARTRxErrorClear(base);
-    MAP_UARTIntClear(base, UART_INT_RX | UART_INT_RT | UART_INT_TX);
-    MAP_UARTIntEnable(base, UART_INT_RX | UART_INT_RT);
+    uart_config(base, board_get_sys_clock_hz(), baud, databits, stopbits, parity);
+    uart_set_fifo_trigger_levels(base, UART_FIFO_RX_2_8, UART_FIFO_TX_2_8);
+    uart_set_tx_int_eot(base, false);
+    uart_clear_rx_errors(base);
+    uart_clear_interrupt_flags(base, UART_INT_RX | UART_INT_RT | UART_INT_TX);
+    uart_enable_interrupts(base, UART_INT_RX | UART_INT_RT);
 
     if (port == USB_CDC_PORT_APP) {
         uart0_tx_fill_fifo();
         if (uart_ring_used(&s_uart.tx0_ring) > 0U) {
-            MAP_UARTIntEnable(base, UART_INT_TX);
+            uart_enable_interrupts(base, UART_INT_TX);
         }
     }
 
-    NVIC_EnableIRQ(irqn);
+    nvic_enable_irq(irqn);
 }
 
 /* ---- UART Interrupt Handlers ---- */
 
 static void uart_rx_drain_isr(uint32_t base, uart_ring_t *rx_ring)
 {
-    while (MAP_UARTCharsAvail(base)) {
-        int32_t ch = MAP_UARTCharGetNonBlocking(base);
-        if (ch >= 0) {
-            uart_ring_push_byte(rx_ring, (uint8_t)ch);
-        }
+    while (!uart_is_rx_fifo_empty(base)) {
+        uart_ring_push_byte(rx_ring, uart_recv(base));
     }
 
-    if (MAP_UARTRxErrorGet(base) != 0U) {
-        MAP_UARTRxErrorClear(base);
+    if (uart_get_rx_errors(base) != 0U) {
+        uart_clear_rx_errors(base);
     }
 }
 
-void uart0_irq_handler(void)
+void uart0_isr(void)
 {
-    uint32_t status = MAP_UARTIntStatus(BOARD_APP_UART_BASE, true);
-    MAP_UARTIntClear(BOARD_APP_UART_BASE, status);
+    uint32_t status = uart_get_interrupt_status(BOARD_APP_UART_BASE, true);
+    uart_clear_interrupt_flags(BOARD_APP_UART_BASE, status);
 
     if ((status & (UART_INT_RX | UART_INT_RT)) != 0U) {
         uart_rx_drain_isr(BOARD_APP_UART_BASE, &s_uart.rx_rings[USB_CDC_PORT_APP]);
@@ -260,15 +227,15 @@ void uart0_irq_handler(void)
     if ((status & UART_INT_TX) != 0U) {
         uart0_tx_fill_fifo();
         if (uart_ring_used(&s_uart.tx0_ring) == 0U) {
-            MAP_UARTIntDisable(BOARD_APP_UART_BASE, UART_INT_TX);
+            uart_disable_interrupts(BOARD_APP_UART_BASE, UART_INT_TX);
         }
     }
 }
 
-void uart7_irq_handler(void)
+void uart7_isr(void)
 {
-    uint32_t status = MAP_UARTIntStatus(BOARD_AUX_UART_BASE, true);
-    MAP_UARTIntClear(BOARD_AUX_UART_BASE, status);
+    uint32_t status = uart_get_interrupt_status(BOARD_AUX_UART_BASE, true);
+    uart_clear_interrupt_flags(BOARD_AUX_UART_BASE, status);
 
     if ((status & (UART_INT_RX | UART_INT_RT)) != 0U) {
         uart_rx_drain_isr(BOARD_AUX_UART_BASE, &s_uart.rx_rings[USB_CDC_PORT_AUX]);
@@ -289,35 +256,28 @@ void cdc_uart_init(void)
     uart_ring_reset(&s_uart.tx0_ring);
 
     /* Enable UART0 (CDC0 App UART) and UART7 (CDC1 Aux/SWO RX-only) */
-    MAP_SysCtlPeripheralReset(BOARD_APP_UART_PERIPH);
-    MAP_SysCtlPeripheralEnable(BOARD_APP_UART_PERIPH);
-    while (!MAP_SysCtlPeripheralReady(BOARD_APP_UART_PERIPH)) {
-    }
+    sysctl_periph_reset_pulse(BOARD_APP_UART_PERIPH);
+    sysctl_periph_enable_and_wait(BOARD_APP_UART_PERIPH);
 
-    MAP_SysCtlPeripheralReset(BOARD_AUX_UART_PERIPH);
-    MAP_SysCtlPeripheralEnable(BOARD_AUX_UART_PERIPH);
-    while (!MAP_SysCtlPeripheralReady(BOARD_AUX_UART_PERIPH)) {
-    }
+    sysctl_periph_reset_pulse(BOARD_AUX_UART_PERIPH);
+    sysctl_periph_enable_and_wait(BOARD_AUX_UART_PERIPH);
 
-    /* Configure UART0 pins: PA0 (U0RX) + PA1 (U0TX) */
-    MAP_GPIOPinConfigure(GPIO_PA0_U0RX);
-    MAP_GPIOPinConfigure(GPIO_PA1_U0TX);
-    MAP_GPIOPinTypeUART(BOARD_APP_UART_PORT_BASE, BOARD_APP_UART_RX_PIN | BOARD_APP_UART_TX_PIN);
-    /* Weak pull-up on RX prevents floating break/framing noise when target is unpowered */
-    MAP_GPIOPadConfigSet(BOARD_APP_UART_PORT_BASE, BOARD_APP_UART_RX_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
+    /* Configure UART0 pins: PA0 (U0RX) + PA1 (U0TX); weak pull-up on RX */
+    gpio_mode_setup(BOARD_APP_UART_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_PULLUP, BOARD_APP_UART_RX_PIN);
+    gpio_mode_setup(BOARD_APP_UART_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_NONE, BOARD_APP_UART_TX_PIN);
+    gpio_set_af(BOARD_APP_UART_PORT_BASE, GPIO_AF_PA0_U0RX, BOARD_APP_UART_RX_PIN | BOARD_APP_UART_TX_PIN);
 
     /* Configure UART7 pin: PC4 (U7RX only; PC5 is XDS_TMS_DIR and must not be touched) */
-    MAP_GPIOPinConfigure(GPIO_PC4_U7RX);
-    MAP_GPIOPinTypeUART(BOARD_AUX_UART_PORT_BASE, BOARD_AUX_UART_RX_PIN);
-    MAP_GPIOPadConfigSet(BOARD_AUX_UART_PORT_BASE, BOARD_AUX_UART_RX_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
+    gpio_mode_setup(BOARD_AUX_UART_PORT_BASE, GPIO_MODE_AF, GPIO_PUPD_PULLUP, BOARD_AUX_UART_RX_PIN);
+    gpio_set_af(BOARD_AUX_UART_PORT_BASE, GPIO_AF_PC4_U7RX, BOARD_AUX_UART_RX_PIN);
 
-    MAP_UARTClockSourceSet(BOARD_APP_UART_BASE, UART_CLOCK_SYSTEM);
-    MAP_UARTClockSourceSet(BOARD_AUX_UART_BASE, UART_CLOCK_SYSTEM);
+    uart_set_clock_source(BOARD_APP_UART_BASE, UART_CC_CS_SYSCLK);
+    uart_set_clock_source(BOARD_AUX_UART_BASE, UART_CC_CS_SYSCLK);
 
-    NVIC_SetPriority(UART0_IRQn, CDC_UART_IRQ_PRIO);
-    NVIC_SetPriority(UART7_IRQn, CDC_UART_IRQ_PRIO);
-    NVIC_ClearPendingIRQ(UART0_IRQn);
-    NVIC_ClearPendingIRQ(UART7_IRQn);
+    nvic_set_priority(NVIC_UART0_IRQ, BOARD_NVIC_PRIO(CDC_UART_IRQ_PRIO));
+    nvic_set_priority(NVIC_UART7_IRQ, BOARD_NVIC_PRIO(CDC_UART_IRQ_PRIO));
+    nvic_clear_pending_irq(NVIC_UART0_IRQ);
+    nvic_clear_pending_irq(NVIC_UART7_IRQ);
 
     usb_cdc_line_coding_t coding;
     for (uint8_t port = 0U; port < USB_CDC_PORT_COUNT; port++) {
@@ -399,7 +359,7 @@ bool cdc_uart_poll(void)
                 uint32_t crit = uart_crit_enter();
                 uart0_tx_fill_fifo();
                 if (uart_ring_used(&s_uart.tx0_ring) > 0U) {
-                    MAP_UARTIntEnable(BOARD_APP_UART_BASE, UART_INT_TX);
+                    uart_enable_interrupts(BOARD_APP_UART_BASE, UART_INT_TX);
                 }
                 uart_crit_exit(crit);
                 did_work = true;

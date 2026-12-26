@@ -1,5 +1,5 @@
 /*
- * board.c - LP-XDS110ET Board Support Package implementation.
+ * board.c - LP-XDS110ET Board Support Package implementation (libopencm3).
  *
  * Configures system clock, GPIO peripherals, board hardware ID detection,
  * USB3300 ULPI PHY presence detection, status LEDs, target nSRST, and safe
@@ -7,10 +7,13 @@
  */
 
 #include <string.h>
-#include <driverlib/rom.h>
-#include <driverlib/rom_map.h>
-#include <driverlib/systick.h>
-#include <driverlib/interrupt.h>
+
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/nvic.h>
+#include <libopencm3/cm3/systick.h>
+#include <libopencm3/msp432/e4/flash.h>
+#include <libopencm3/msp432/e4/gpio.h>
+#include <libopencm3/msp432/e4/systemcontrol.h>
 
 #include "board_lp_xds110et.h"
 
@@ -27,31 +30,27 @@ static board_state_t s_board = {
     .config_flash_addr = 0x000FC000U,
 };
 
-void systick_handler(void)
+void sys_tick_handler(void)
 {
     s_board.uptime_ms++;
 }
 
 static void board_init_systick(void)
 {
-    MAP_SysTickPeriodSet(s_board.sys_clock_hz / 1000U);
-    MAP_SysTickIntEnable();
-    MAP_SysTickEnable();
-    MAP_IntMasterEnable();
-}
-
-static void board_enable_peripheral(uint32_t periph)
-{
-    MAP_SysCtlPeripheralEnable(periph);
-    while (!MAP_SysCtlPeripheralReady(periph)) {
-    }
+    systick_set_clocksource(STK_CSR_CLKSOURCE_AHB);
+    systick_set_reload((s_board.sys_clock_hz / 1000U) - 1U);
+    systick_clear();
+    systick_interrupt_enable();
+    systick_counter_enable();
+    cm_enable_interrupts();
 }
 
 static void board_init_leds(void)
 {
-    board_enable_peripheral(BOARD_LED_PORT_PERIPH);
-    MAP_GPIOPinTypeGPIOOutput(BOARD_LED_PORT_BASE, BOARD_LED_ALL_PINS);
-    MAP_GPIOPadConfigSet(BOARD_LED_PORT_BASE, BOARD_LED_ALL_PINS, GPIO_STRENGTH_8MA, GPIO_PIN_TYPE_STD);
+    sysctl_periph_enable_and_wait(BOARD_LED_PORT_PERIPH);
+    gpio_mode_setup(BOARD_LED_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BOARD_LED_ALL_PINS);
+    gpio_set_output_options(
+        BOARD_LED_PORT_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_8MA, GPIO_SLEW_CTL_DISABLE, BOARD_LED_ALL_PINS);
     board_led_green_set(false);
     board_led_red_set(false);
 }
@@ -62,35 +61,35 @@ static void board_detect_ulpi_phy(void)
      * Probe USB3300-EZK presence on PP2 (USBNXT): configure with weak pull-up.
      * An idle USB3300 actively drives USBNXT LOW; unpopulated boards read HIGH.
      */
-    MAP_GPIOPinTypeGPIOInput(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_NXT_PIN);
-    MAP_GPIOPadConfigSet(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_NXT_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
+    gpio_mode_setup(BOARD_ULPI_DATA_HI_BASE, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, BOARD_ULPI_NXT_PIN);
     board_delay_us(10U);
 
-    uint32_t nxt_val = MAP_GPIOPinRead(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_NXT_PIN);
+    uint8_t nxt_val = gpio_get(BOARD_ULPI_DATA_HI_BASE, BOARD_ULPI_NXT_PIN);
     s_board.has_ulpi_phy = (nxt_val == 0U);
 }
 
 static void board_detect_hw_version(void)
 {
-    MAP_GPIOPinTypeGPIOInput(BOARD_HWID_PORT_BASE, BOARD_HWID_PINS);
-    MAP_GPIOPadConfigSet(BOARD_HWID_PORT_BASE, BOARD_HWID_PINS, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
+    gpio_mode_setup(BOARD_HWID_PORT_BASE, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, BOARD_HWID_PINS);
     board_delay_us(10U);
 
-    uint32_t strap_nibble = (MAP_GPIOPinRead(BOARD_HWID_PORT_BASE, BOARD_HWID_PINS) >> 4U) & 0x0FU;
+    uint32_t strap_nibble = ((uint32_t)gpio_get(BOARD_HWID_PORT_BASE, BOARD_HWID_PINS) >> 4U) & 0x0FU;
     s_board.hw_version = (uint16_t)(0x20U | strap_nibble);
 }
 
 static void board_init_safe_defaults(void)
 {
     /* Release target nSRST (PA6) high with weak pull-up */
-    MAP_GPIOPinTypeGPIOOutput(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN);
-    MAP_GPIOPadConfigSet(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN, GPIO_STRENGTH_8MA, GPIO_PIN_TYPE_STD_WPU);
+    gpio_mode_setup(BOARD_JTAG_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_PULLUP, BOARD_TARGET_SRST_PIN);
+    gpio_set_output_options(
+        BOARD_JTAG_PORT_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_8MA, GPIO_SLEW_CTL_DISABLE, BOARD_TARGET_SRST_PIN);
     board_srst_set(false);
 
     /* Set TMS level-shifter direction (PC5) high (output) as default */
-    MAP_GPIOPinTypeGPIOOutput(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN);
-    MAP_GPIOPadConfigSet(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN, GPIO_STRENGTH_8MA, GPIO_PIN_TYPE_STD);
-    MAP_GPIOPinWrite(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN, BOARD_TMS_DIR_PIN);
+    gpio_mode_setup(BOARD_TMS_DIR_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BOARD_TMS_DIR_PIN);
+    gpio_set_output_options(
+        BOARD_TMS_DIR_PORT_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_8MA, GPIO_SLEW_CTL_DISABLE, BOARD_TMS_DIR_PIN);
+    gpio_set(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN);
 
     /*
      * Safe defaults for EnergyTrace HDR analog front-end:
@@ -102,22 +101,23 @@ static void board_init_safe_defaults(void)
      */
     const uint8_t et_portm_pins =
         BOARD_ET_BYPASS_PIN | BOARD_ET_CALIBRATE_PIN | BOARD_ET_ADC_START_PIN | BOARD_ET_CAL0_PIN | BOARD_ET_CAL1_PIN;
-    MAP_GPIOPinTypeGPIOOutput(BOARD_ET_SW_PORT_BASE, et_portm_pins);
-    MAP_GPIOPinWrite(BOARD_ET_SW_PORT_BASE, et_portm_pins, 0U);
+    gpio_mode_setup(BOARD_ET_SW_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, et_portm_pins);
+    gpio_clear(BOARD_ET_SW_PORT_BASE, et_portm_pins);
 
-    MAP_GPIOPinTypeGPIOOutput(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN);
-    MAP_GPIOPinWrite(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN, 0U);
+    gpio_mode_setup(BOARD_ET_CAL2_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BOARD_ET_CAL2_PIN);
+    gpio_clear(BOARD_ET_CAL2_PORT_BASE, BOARD_ET_CAL2_PIN);
 
-    MAP_GPIOPinTypeGPIOOutput(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN);
-    MAP_GPIOPinWrite(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN, BOARD_ET_ADC_NRESET_PIN);
+    gpio_mode_setup(BOARD_ET_RESET_PORT, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BOARD_ET_ADC_NRESET_PIN);
+    gpio_set(BOARD_ET_RESET_PORT, BOARD_ET_ADC_NRESET_PIN);
 }
 
 void board_init(void)
 {
-    s_board.sys_clock_hz = MAP_SysCtlClockFreqSet(BOARD_SYS_CLOCK_CONFIG, BOARD_SYS_CLOCK_HZ);
+    s_board.sys_clock_hz =
+        sysctl_clock_setup_pll(SYSCTL_OSC_MOSC, SYSCTL_XTAL_16MHZ, SYSCTL_VCO_480MHZ, BOARD_SYS_CLOCK_HZ);
 
-    s_board.flash_size_bytes = MAP_SysCtlFlashSizeGet();
-    uint32_t sector_size = MAP_SysCtlFlashSectorSizeGet();
+    s_board.flash_size_bytes = flash_get_size();
+    uint32_t sector_size = flash_get_sector_size();
     if (s_board.flash_size_bytes > sector_size) {
         s_board.config_flash_addr = s_board.flash_size_bytes - sector_size;
     }
@@ -125,22 +125,23 @@ void board_init(void)
     board_init_leds();
 
     /* Enable all GPIO ports used on LP-XDS110ET */
-    static const uint32_t gpio_periphs[] = {
-        SYSCTL_PERIPH_GPIOA,
-        SYSCTL_PERIPH_GPIOB,
-        SYSCTL_PERIPH_GPIOC,
-        SYSCTL_PERIPH_GPIOE,
-        SYSCTL_PERIPH_GPIOF,
-        SYSCTL_PERIPH_GPIOJ,
-        SYSCTL_PERIPH_GPIOK,
-        SYSCTL_PERIPH_GPIOL,
-        SYSCTL_PERIPH_GPIOM,
-        SYSCTL_PERIPH_GPION,
-        SYSCTL_PERIPH_GPIOP,
-        SYSCTL_PERIPH_GPIOQ,
+    static const enum msp432_periph gpio_periphs[] = {
+        PERIPH_GPIOA,
+        PERIPH_GPIOB,
+        PERIPH_GPIOC,
+        PERIPH_GPIOE,
+        PERIPH_GPIOF,
+        PERIPH_GPIOJ,
+        PERIPH_GPIOK,
+        PERIPH_GPIOL,
+        PERIPH_GPIOM,
+        PERIPH_GPION,
+        PERIPH_GPIOP,
+        PERIPH_GPIOQ,
     };
+
     for (uint32_t i = 0U; i < (sizeof(gpio_periphs) / sizeof(gpio_periphs[0])); i++) {
-        board_enable_peripheral(gpio_periphs[i]);
+        sysctl_periph_enable_and_wait(gpio_periphs[i]);
     }
 
     board_detect_ulpi_phy();
@@ -202,23 +203,22 @@ uint32_t board_read_config_word(void)
 
 void board_led_green_set(bool on)
 {
-    MAP_GPIOPinWrite(BOARD_LED_PORT_BASE, BOARD_LED_GREEN_PIN, on ? BOARD_LED_GREEN_PIN : 0U);
+    gpio_write_pins(BOARD_LED_PORT_BASE, BOARD_LED_GREEN_PIN, on ? BOARD_LED_GREEN_PIN : 0U);
 }
 
 void board_led_red_set(bool on)
 {
-    MAP_GPIOPinWrite(BOARD_LED_PORT_BASE, BOARD_LED_RED_PIN, on ? BOARD_LED_RED_PIN : 0U);
+    gpio_write_pins(BOARD_LED_PORT_BASE, BOARD_LED_RED_PIN, on ? BOARD_LED_RED_PIN : 0U);
 }
 
 void board_srst_set(bool assert_low)
 {
-    uint8_t val = assert_low ? 0U : BOARD_TARGET_SRST_PIN;
-    MAP_GPIOPinWrite(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN, val);
+    gpio_write_pins(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN, assert_low ? 0U : BOARD_TARGET_SRST_PIN);
 }
 
 bool board_srst_get(void)
 {
-    return MAP_GPIOPinRead(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN) == 0U;
+    return gpio_get(BOARD_JTAG_PORT_BASE, BOARD_TARGET_SRST_PIN) == 0U;
 }
 
 uint32_t board_get_uptime_ms(void)
@@ -228,10 +228,10 @@ uint32_t board_get_uptime_ms(void)
 
 void board_delay_ms(uint32_t ms)
 {
-    /* SysCtlDelay executes 3 CPU cycles per iteration */
+    /* sysctl_delay executes 3 CPU cycles per iteration */
     uint32_t cycles_per_ms = s_board.sys_clock_hz / 3000U;
     while (ms > 0U) {
-        MAP_SysCtlDelay(cycles_per_ms);
+        sysctl_delay(cycles_per_ms);
         ms--;
     }
 }
@@ -240,6 +240,6 @@ void board_delay_us(uint32_t us)
 {
     uint32_t cycles_per_us = s_board.sys_clock_hz / 3000000U;
     if ((us > 0U) && (cycles_per_us > 0U)) {
-        MAP_SysCtlDelay(us * cycles_per_us);
+        sysctl_delay(us * cycles_per_us);
     }
 }

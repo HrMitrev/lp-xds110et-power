@@ -2,26 +2,25 @@
  * dfu_jump.c - Safe re-entry into TI's preserved 16 KiB USB DFU bootloader.
  *
  * Matches the verified teardown sequence from firmware_3.0.0.45.bin
- * (0x00025F58) using MSP432E4 DriverLib and CMSIS NVIC calls.
+ * (0x00025F58) using libopencm3 Cortex-M and MSP432E4 APIs.
  */
 
 #include "dfu_jump.h"
 
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/nvic.h>
+#include <libopencm3/cm3/systick.h>
+#include <libopencm3/msp432/e4/systemcontrol.h>
+#include <libopencm3/msp432/e4/usb.h>
+
 #include "board_lp_xds110et.h"
-#include "driverlib/interrupt.h"
-#include "driverlib/rom.h"
-#include "driverlib/rom_map.h"
-#include "driverlib/sysctl.h"
-#include "driverlib/systick.h"
-#include "driverlib/usb.h"
 #include "usb/usb_device.h"
 
 /*
  * Bootloader SVCall vector slot (index 11 = byte offset 0x2C in the preserved
  * bootloader at flash address 0x00000000, provided by msp432e401y.ld).
  */
-#define DFU_USB_INTERNAL_CLK_DIV   8U /* 480 MHz PLL VCO / 8 = 60 MHz */
-#define DFU_MAX_EXTERNAL_IRQS      111U
+#define DFU_USB_INTERNAL_CLK_DIV   8U          /* 480 MHz PLL VCO / 8 = 60 MHz */
 #define DFU_DOUBLE_RESET_MAGIC     0x44465521U /* "DFU!" */
 #define DFU_DOUBLE_RESET_WINDOW_MS 400U
 
@@ -52,27 +51,25 @@ void dfu_jump_enter(void)
     board_led_red_set(false);
     usb_device_disconnect();
 
-    MAP_IntMasterDisable();
-    MAP_SysTickIntDisable();
-    MAP_SysTickDisable();
+    cm_disable_interrupts();
+    systick_interrupt_disable();
+    systick_counter_disable();
 
-    /* Disable and clear pending state on all external NVIC interrupts via CMSIS */
-    for (uint32_t irq = 0U; irq < DFU_MAX_EXTERNAL_IRQS; irq++) {
-        NVIC_DisableIRQ((IRQn_Type)irq);
-        NVIC_ClearPendingIRQ((IRQn_Type)irq);
+    /* Disable and clear pending state on all external NVIC interrupts */
+    for (uint8_t irq = 0U; irq < NVIC_IRQ_COUNT; irq++) {
+        nvic_disable_irq(irq);
+        nvic_clear_pending_irq(irq);
     }
 
     /* Reset USB0 and restore internal 60 MHz clock expected by the DFU bootloader */
-    MAP_SysCtlPeripheralReset(SYSCTL_PERIPH_USB0);
-    MAP_SysCtlPeripheralEnable(SYSCTL_PERIPH_USB0);
-    while (!MAP_SysCtlPeripheralReady(SYSCTL_PERIPH_USB0)) {
-    }
-    MAP_USBClockEnable(USB0_BASE, DFU_USB_INTERNAL_CLK_DIV, USB_CLOCK_INTERNAL);
+    sysctl_periph_reset_pulse(PERIPH_USB0);
+    sysctl_periph_enable_and_wait(PERIPH_USB0);
+    usb_clock_enable(DFU_USB_INTERNAL_CLK_DIV, USB_CLOCK_INTERNAL);
 
     /* Hold detached for ~1 second so the USB host detects disconnect cleanly */
     board_delay_ms(1000U);
 
-    MAP_IntMasterEnable();
+    cm_enable_interrupts();
 
     /* Branch to TI Flash DFU bootloader re-entry vector at 0x0000002C */
     void (*bootloader_enter)(void) = (void (*)(void))__dfu_bootloader_entry_vec;

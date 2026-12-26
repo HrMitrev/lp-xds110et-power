@@ -1,6 +1,7 @@
 # Makefile for TI MSP432E401Y Firmware (XDS110 / LP-XDS110ET)
 #
 # Builds bare-metal firmware targeting flash offset 0x4000 (DFU application space)
+# using libopencm3 (msp432/e4) with zero TI SDK or CMSIS dependencies.
 
 TARGET     ?= firmware
 BUILD_DIR   = build
@@ -38,17 +39,20 @@ endif
 # Architecture & Hardware Floating-Point flags for Cortex-M4F
 MCU_FLAGS   = -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16
 
+# libopencm3 paths
+LOCM3_DIR       = third_party/libopencm3
+LOCM3_STAMP     = $(LOCM3_DIR)/include/libopencm3/msp432/e4/usb.h
+LOCM3_IRQ_JSON  = $(LOCM3_DIR)/include/libopencm3/msp432/e4/irq.json
+LOCM3_NVIC_H    = $(LOCM3_DIR)/include/libopencm3/msp432/e4/nvic.h
+LOCM3_VEC_NVIC  = $(LOCM3_DIR)/lib/msp432/e4/vector_nvic.c
+
 # Include paths
 INCLUDES    = -Isrc \
-              -Isdk \
-              -Isdk/ti/devices/msp432e4 \
-              -Isdk/ti/devices/msp432e4/driverlib \
-              -Isdk/ti/devices/msp432e4/inc \
-              -Isdk/third_party/CMSIS/Include
+              -I$(LOCM3_DIR)/include
 
 # Black Magic Debug Probe (BMP) build options
 #   BMP_ENABLE=1       Compile & link Black Magic Debug GDB/RTT server (GPLv3)
-#   BMP_DEFAULT_MODE=0 Boot in Normal mode (0, default; auto-switches to BMP on GDB packet) or BMP mode (1)
+#   BMP_DEFAULT_MODE=1 Boot in BMP mode (1, default) or Normal mode (0; auto-switches to BMP on GDB packet)
 BMP_ENABLE       ?= 1
 BMP_DEFAULT_MODE ?= 1
 
@@ -59,14 +63,11 @@ EFFECTIVE_BMP_DEFAULT_MODE := $(BMP_DEFAULT_MODE)
 endif
 
 # Preprocessor defines
-DEFINES     = -Dgcc \
-              -D__MSP432E401Y__ \
-              -DTARGET_IS_MSP432E401Y \
-              -DPART_MSP432E401Y \
+DEFINES     = -DMSP432E4 \
               -DFW_DEFAULT_BMP_MODE=$(EFFECTIVE_BMP_DEFAULT_MODE) \
               -DFW_BMP_GDB_COMPILED=$(BMP_ENABLE)
 
-# Compiler options (size optimization, dead code stripping, standards compliance)
+# Compiler options (LTO, dead code stripping, standards compliance)
 CFLAGS      = $(MCU_FLAGS) $(DEFINES) $(INCLUDES) \
               -O3 -flto -g3 -Wall -Wextra \
               -Wno-unused-parameter -Wno-old-style-declaration \
@@ -84,19 +85,28 @@ LDFLAGS     = $(MCU_FLAGS) \
               -Wl,-Map=$(BUILD_DIR)/$(TARGET).map
 
 # Source files
-APP_SRCS    = src/main.c src/startup_gcc.c src/board.c src/dfu_jump.c \
+APP_SRCS    = src/main.c src/board.c src/dfu_jump.c \
               src/usb/usb_descriptors.c src/usb/usb_device.c \
               src/protocol/xds_cmd.c \
               src/energytrace/et_hdr.c \
               src/uart/cdc_uart.c \
               src/gpio/aux_gpio.c \
               src/dap/cmsis_dap.c src/dap/swd.c src/dap/xds_swd.c
-DL_DIR      = sdk/ti/devices/msp432e4/driverlib
-DL_SRCS     = $(DL_DIR)/sysctl.c $(DL_DIR)/gpio.c $(DL_DIR)/cpu.c \
-              $(DL_DIR)/interrupt.c $(DL_DIR)/fpu.c $(DL_DIR)/systick.c \
-              $(DL_DIR)/usb.c $(DL_DIR)/ssi.c $(DL_DIR)/udma.c \
-              $(DL_DIR)/uart.c
-SDK_STAMP   = $(DL_DIR)/driverlib.h
+
+LOCM3_SRCS  = $(LOCM3_DIR)/lib/cm3/vector.c \
+              $(LOCM3_DIR)/lib/cm3/nvic.c \
+              $(LOCM3_DIR)/lib/cm3/systick.c \
+              $(LOCM3_DIR)/lib/cm3/scb.c \
+              $(LOCM3_DIR)/lib/cm3/dwt.c \
+              $(LOCM3_DIR)/lib/cm3/assert.c \
+              $(LOCM3_DIR)/lib/cm3/sync.c \
+              $(LOCM3_DIR)/lib/msp432/e4/systemcontrol.c \
+              $(LOCM3_DIR)/lib/msp432/e4/flash.c \
+              $(LOCM3_DIR)/lib/msp432/e4/gpio.c \
+              $(LOCM3_DIR)/lib/msp432/e4/uart.c \
+              $(LOCM3_DIR)/lib/msp432/e4/ssi.c \
+              $(LOCM3_DIR)/lib/msp432/e4/udma.c \
+              $(LOCM3_DIR)/lib/msp432/e4/usb.c
 
 # Black Magic Debug core & Cortex-M targets (compiled as gnu11 when BMP_ENABLE=1)
 BMP_DIR       = third_party/blackmagic/src
@@ -158,7 +168,7 @@ endif
 
 FORMAT_FILES = $(wildcard src/*.c src/*.h src/*/*.c src/*/*.h)
 
-SRCS        = $(APP_SRCS) $(DL_SRCS)
+SRCS        = $(APP_SRCS) $(LOCM3_SRCS)
 APP_OBJS    = $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRCS))
 OBJS        = $(APP_OBJS) $(BMP_OBJS)
 DEPS        = $(OBJS:.o=.d)
@@ -168,7 +178,7 @@ DEPS        = $(OBJS:.o=.d)
 BUILD_CFG_STAMP = $(BUILD_DIR)/.build_config
 BUILD_CFG_SIG   = $(CC)|$(BMP_ENABLE)|$(EFFECTIVE_BMP_DEFAULT_MODE)|$(CFLAGS)|$(BMP_CFLAGS)|$(LDFLAGS)|$(SRCS)|$(BMP_SRCS)
 
-.PHONY: all clean check-sdk fetch-sdk sdk fetch-bmp bmp fetch-toolchain toolchain inspect flash clang-format compile-commands clangd-check test-hil test-swd FORCE
+.PHONY: all clean fetch-libopencm3 libopencm3 fetch-bmp bmp fetch-toolchain toolchain inspect flash clang-format compile-commands clangd-check test-hil test-swd FORCE
 
 all: $(BUILD_DIR)/$(TARGET).bin $(BUILD_DIR)/$(TARGET).hex compile_commands.json
 
@@ -182,22 +192,26 @@ $(BUILD_CFG_STAMP): FORCE
 			echo "  CLEAN Makefile or build configuration changed"; \
 			rm -rf $(BUILD_DIR); \
 		fi; \
-		mkdir -p $(BUILD_DIR)/src $(BUILD_DIR)/sdk/ti/devices/msp432e4/driverlib; \
+		mkdir -p $(BUILD_DIR)/src $(BUILD_DIR)/$(LOCM3_DIR)/lib/cm3 $(BUILD_DIR)/$(LOCM3_DIR)/lib/msp432/e4; \
 		printf '%s' "$$CUR" > "$@"; \
 	fi
 
-# Ensure build-config check and SDK/BMP sources are ready before compiling
-$(APP_OBJS): $(BUILD_CFG_STAMP) | $(SDK_STAMP)
+# Ensure build-config check and libopencm3/BMP sources + generated NVIC headers are ready
+$(APP_OBJS): $(BUILD_CFG_STAMP) | $(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC)
 ifeq ($(BMP_ENABLE),1)
-$(BMP_OBJS): $(BUILD_CFG_STAMP) | $(SDK_STAMP) $(BMP_STAMP) $(BMP_VERSION_H)
+$(BMP_OBJS): $(BUILD_CFG_STAMP) | $(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC) $(BMP_STAMP) $(BMP_VERSION_H)
 endif
 
-$(SDK_STAMP):
-	$(ECHO) "SDK not found. Fetching MSP432E4 DriverLib..."
-	$(Q)$(PYTHON) scripts/fetch_sdk.py
+$(LOCM3_STAMP):
+	$(ECHO) "libopencm3 not found. Fetching msp432e4 branch..."
+	$(Q)$(PYTHON) scripts/fetch_libopencm3.py
+
+$(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC): $(LOCM3_IRQ_JSON) | $(LOCM3_STAMP)
+	$(ECHO) "  GEN   libopencm3 msp432/e4 NVIC headers"
+	$(Q)(cd $(LOCM3_DIR) && $(PYTHON) ./scripts/irq2nvic_h ./include/libopencm3/msp432/e4/irq.json)
 
 $(BMP_STAMP):
-	$(ECHO) "Black Magic Debug sources not found. Fetching main branch..."
+	$(ECHO) "Black Magic Debug sources not found. Fetching pr/cc23xx branch..."
 	$(Q)$(PYTHON) scripts/fetch_bmp.py
 
 $(BMP_VERSION_H): $(BMP_STAMP) $(BUILD_CFG_STAMP)
@@ -205,16 +219,8 @@ $(BMP_VERSION_H): $(BMP_STAMP) $(BUILD_CFG_STAMP)
 	$(Q)VCS_TAG=$$(git -C third_party/blackmagic describe --always --dirty 2>/dev/null || echo "v2.0-openfw"); \
 		printf '#define FIRMWARE_VERSION "v2.0-%s"\n' "$$VCS_TAG" > $@
 
-$(DL_SRCS): | $(SDK_STAMP)
-	@if [ ! -f $@ ]; then \
-		echo "Missing SDK source: $@"; \
-		exit 1; \
-	fi
-
-check-sdk: $(SDK_STAMP)
-
-fetch-sdk sdk:
-	$(Q)$(PYTHON) scripts/fetch_sdk.py
+fetch-libopencm3 libopencm3:
+	$(Q)$(PYTHON) scripts/fetch_libopencm3.py
 
 fetch-bmp bmp:
 	$(Q)$(PYTHON) scripts/fetch_bmp.py
@@ -224,7 +230,6 @@ fetch-toolchain toolchain:
 
 $(BUILD_DIR):
 	$(Q)mkdir -p $(BUILD_DIR)/src
-	$(Q)mkdir -p $(BUILD_DIR)/sdk/ti/devices/msp432e4/driverlib
 
 $(BUILD_DIR)/%.o: %.c
 	$(Q)mkdir -p $(dir $@)

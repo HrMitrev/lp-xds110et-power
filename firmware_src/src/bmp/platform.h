@@ -19,7 +19,7 @@
 #define RTT_UP_BUF_SIZE   (2048U + 8U)
 #define RTT_DOWN_BUF_SIZE 256U
 
-/* Forward declarations avoid pulling msp432e401y.h (SRAM_BASE) into upstream BMP targets */
+/* Forward declarations avoid pulling MCU register headers into upstream BMP targets */
 void board_led_red_set(bool on);
 void bmp_tap_clk_output_enable(bool enable);
 

@@ -44,12 +44,11 @@ firmware_src/
 ├── msp432e401y.ld                  # Linker script (flash offset 0x4000, 256 KiB SRAM)
 ├── scripts/
 │   ├── fetch_bmp.py                # Automated Black Magic Debug (pr/cc23xx branch) downloader
-│   ├── fetch_sdk.py                # Automated TI MSP432E4 DriverLib & CMSIS downloader
+│   ├── fetch_libopencm3.py         # Automated libopencm3 (msp432e4 branch) downloader
 │   ├── fetch_toolchain.py          # Optional standalone GCC 16 arm-none-eabi fetcher
 │   └── gen_compile_commands.py     # Generates compile_commands.json for clangd
 ├── src/
 │   ├── main.c                      # Super-loop, BCD version (3.0.0.45), subsystem dispatch
-│   ├── startup_gcc.c               # Cortex-M4F vector table (CAN1 @ IRQ 39, USB0 @ IRQ 42)
 │   ├── board_lp_xds110et.h / .c    # LP-XDS110ET BSP (120 MHz PLL, LEDs, HW ID, nSRST, SysTick, LE helpers)
 │   ├── dfu_jump.h / .c             # Double-reset failsafe & safe DFU bootloader jump
 │   ├── usb/
@@ -84,7 +83,7 @@ firmware_src/
 ## Build, Flash & Test Commands
 
 ```bash
-# Build firmware (auto-fetches MSP432E4 DriverLib SDK and Black Magic Debug pr/cc23xx; boots in BMP mode by default)
+# Build firmware (auto-fetches libopencm3 msp432e4 and Black Magic Debug pr/cc23xx; boots in BMP mode by default)
 make -C firmware_src
 # Optional: boot in Normal XDS110/CMSIS-DAP mode or build without BMP
 make -C firmware_src BMP_DEFAULT_MODE=0
@@ -145,6 +144,6 @@ Apples-to-apples benchmark flashing a **258 KiB** multi-region image (Bootloader
 | **Total Wall Time** | **`30.90 s`** | **`12.08 s`** | **`9.01 s`** | **3.43× faster** | **25.4% faster** |
 
 ### Key Optimizations
-1. **Inline Bit-Masked GPIO SWD Engine (`src/dap/swd.c`)**: Replaced per-bit `MAP_GPIOPinWrite` ROM indirect calls with DriverLib single-instruction bit-masked `HWREG(BOARD_JTAG_PORT_BASE + (mask << 2))` writes (`SWCLK` + `SWDIO` updated in one `STR`) under `-O2` / `always_inline` with calibrated loop pacing, lifting max SWD clock from ~1.0 MHz to ~10 MHz.
+1. **Inline Bit-Masked GPIO SWD Engine (`src/dap/swd.c`)**: Uses libopencm3 single-instruction bit-masked `GPIO_DATA(port)[mask]` writes (`SWCLK` + `SWDIO` updated in one `STR`) under `-O2` / `always_inline` with calibrated loop pacing, lifting max SWD clock from ~1.0 MHz to ~10 MHz.
 2. **Full 512 B High-Speed `CMD IN (0x83)` USB FIFO (`src/usb/usb_device.c`)**: Swapped FIFO sizes between `CMD IN (0x83)` (`256 B → 512 B`) and RX-only `CDC1 OUT (0x04)` (`512 B → 256 B`) within the 4,096 B USB0 FIFO budget, eliminating premature USB short packets that previously split 4 KiB `CMAPI_READ_MEM` responses into 16 separate host URBs.
 3. **CMAPI & `SEC_AP` SACI Fast Path (`src/dap/xds_swd.c`)**: Split `xds_swd_cmapi_xfer()` into an inlined `SWD_ACK_OK` fast path with out-of-line `WAIT`/`FAULT` recovery, hoisted AP bank selection (`0x00`) out of `SACI` read/write loops, and eliminated redundant per-word trailing idle clocks during SACI TX.

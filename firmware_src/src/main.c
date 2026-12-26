@@ -16,6 +16,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <libopencm3/cm3/cortex.h>
+
 #include "bmp/bmp_mode.h"
 #include "board_lp_xds110et.h"
 #include "dap/cmsis_dap.h"
@@ -127,7 +129,7 @@ int main(void)
         app_update_leds();
 
         if (!did_work) {
-            __WFI();
+            cm_wfi();
         }
     }
 

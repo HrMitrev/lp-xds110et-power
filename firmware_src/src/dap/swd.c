@@ -1,8 +1,8 @@
 /*
  * swd.c - ARM ADIv5.2 Serial Wire Debug (SWD) bit-bang engine for LP-XDS110ET.
  *
- * Uses MSP432E4 DriverLib bit-masked GPIO writes (HWREG) and CMSIS GPIOA->DIR
- * for high-speed single-instruction SWCLK/SWDIO toggling (up to ~10 MHz) with
+ * Uses libopencm3 MSP432E4 bit-masked GPIO_DATA() writes and GPIO_DIR() for
+ * high-speed single-instruction SWCLK/SWDIO toggling (up to ~10 MHz) with
  * calibrated cycle pacing for exact SWCLK frequency control.
  */
 
@@ -10,17 +10,17 @@
 
 #include <stddef.h>
 
-#include "board_lp_xds110et.h"
-#include "driverlib/gpio.h"
-#include "driverlib/rom.h"
-#include "driverlib/rom_map.h"
-#include "driverlib/types.h"
+#include <libopencm3/cm3/cortex.h>
+#include <libopencm3/cm3/dwt.h>
+#include <libopencm3/msp432/e4/gpio.h>
 
-/* Bit-masked MSP432E4 GPIO data register addresses (single-instruction access) */
-#define SWD_REG_TCK     (BOARD_JTAG_PORT_BASE + ((uint32_t)BOARD_JTAG_TCK_PIN << 2U))
-#define SWD_REG_TMS     (BOARD_JTAG_PORT_BASE + ((uint32_t)BOARD_JTAG_TMS_PIN << 2U))
-#define SWD_REG_TCK_TMS (BOARD_JTAG_PORT_BASE + ((uint32_t)(BOARD_JTAG_TCK_PIN | BOARD_JTAG_TMS_PIN) << 2U))
-#define SWD_REG_TMS_DIR (BOARD_TMS_DIR_PORT_BASE + ((uint32_t)BOARD_TMS_DIR_PIN << 2U))
+#include "board_lp_xds110et.h"
+
+/* Bit-masked MSP432E4 GPIO data register lvalues (single-instruction access) */
+#define SWD_DATA_TCK     (GPIO_DATA(BOARD_JTAG_PORT_BASE)[BOARD_JTAG_TCK_PIN])
+#define SWD_DATA_TMS     (GPIO_DATA(BOARD_JTAG_PORT_BASE)[BOARD_JTAG_TMS_PIN])
+#define SWD_DATA_TCK_TMS (GPIO_DATA(BOARD_JTAG_PORT_BASE)[BOARD_JTAG_TCK_PIN | BOARD_JTAG_TMS_PIN])
+#define SWD_DATA_TMS_DIR (GPIO_DATA(BOARD_TMS_DIR_PORT_BASE)[BOARD_TMS_DIR_PIN])
 
 /* Fixed loop + GPIO overhead per SWCLK half-cycle at 120 MHz (-O2 fast path) */
 #define SWD_GPIO_OVERHEAD_CYCLES 6U
@@ -44,7 +44,7 @@ static swd_state_t s_swd = {
 static inline __attribute__((always_inline)) void swd_delay_half(uint32_t loops)
 {
     for (uint32_t i = 0U; i < loops; i++) {
-        __NOP();
+        cm_nop();
     }
 }
 
@@ -59,59 +59,59 @@ static inline __attribute__((always_inline)) uint32_t swd_parity32(uint32_t val)
 
 static inline __attribute__((always_inline)) void swd_clk_low(void)
 {
-    HWREG(SWD_REG_TCK) = 0U;
+    SWD_DATA_TCK = 0U;
 }
 
 static inline __attribute__((always_inline)) void swd_dio_write(uint32_t bit)
 {
-    HWREG(SWD_REG_TMS) = (bit != 0U) ? BOARD_JTAG_TMS_PIN : 0U;
+    SWD_DATA_TMS = (bit != 0U) ? BOARD_JTAG_TMS_PIN : 0U;
 }
 
 static inline __attribute__((always_inline)) void swd_dio_dir_out(void)
 {
     /* Switch U10 TMS_DIR HIGH (A->B) BEFORE enabling MCU output on PA3 */
-    HWREG(SWD_REG_TMS_DIR) = BOARD_TMS_DIR_PIN;
-    GPIOA->DIR |= BOARD_JTAG_TMS_PIN;
+    SWD_DATA_TMS_DIR = BOARD_TMS_DIR_PIN;
+    GPIO_DIR(BOARD_JTAG_PORT_BASE) |= BOARD_JTAG_TMS_PIN;
 }
 
 static inline __attribute__((always_inline)) void swd_dio_dir_in(void)
 {
     /* Release PA3 to input BEFORE switching U10 TMS_DIR LOW (B->A) */
-    GPIOA->DIR &= ~BOARD_JTAG_TMS_PIN;
-    HWREG(SWD_REG_TMS_DIR) = 0U;
+    GPIO_DIR(BOARD_JTAG_PORT_BASE) &= ~BOARD_JTAG_TMS_PIN;
+    SWD_DATA_TMS_DIR = 0U;
 }
 
 static inline __attribute__((always_inline)) void swd_write_bit(uint32_t bit, uint32_t loops)
 {
     uint32_t dio = (bit != 0U) ? BOARD_JTAG_TMS_PIN : 0U;
-    HWREG(SWD_REG_TCK_TMS) = dio;
+    SWD_DATA_TCK_TMS = dio;
     swd_delay_half(loops);
-    HWREG(SWD_REG_TCK_TMS) = dio | BOARD_JTAG_TCK_PIN;
+    SWD_DATA_TCK_TMS = dio | BOARD_JTAG_TCK_PIN;
     swd_delay_half(loops);
 }
 
 static inline __attribute__((always_inline)) uint32_t swd_read_bit(uint32_t loops)
 {
-    HWREG(SWD_REG_TCK) = 0U;
+    SWD_DATA_TCK = 0U;
     if (loops == 0U) {
         /* ~30 ns settling margin for U10 level shifter & target T_do at max speed */
-        __NOP();
-        __NOP();
-        __NOP();
+        cm_nop();
+        cm_nop();
+        cm_nop();
     } else {
         swd_delay_half(loops);
     }
-    uint32_t bit = (HWREG(SWD_REG_TMS) != 0U) ? 1U : 0U;
-    HWREG(SWD_REG_TCK) = BOARD_JTAG_TCK_PIN;
+    uint32_t bit = (SWD_DATA_TMS != 0U) ? 1U : 0U;
+    SWD_DATA_TCK = BOARD_JTAG_TCK_PIN;
     swd_delay_half(loops);
     return bit;
 }
 
 static inline __attribute__((always_inline)) void swd_clock_cycle(uint32_t loops)
 {
-    HWREG(SWD_REG_TCK) = 0U;
+    SWD_DATA_TCK = 0U;
     swd_delay_half(loops);
-    HWREG(SWD_REG_TCK) = BOARD_JTAG_TCK_PIN;
+    SWD_DATA_TCK = BOARD_JTAG_TCK_PIN;
     swd_delay_half(loops);
 }
 
@@ -119,10 +119,8 @@ static inline __attribute__((always_inline)) void swd_clock_cycle(uint32_t loops
 
 void swd_init(void)
 {
-    /* Enable Cortex-M4 DWT cycle counter for accurate SWCLK pacing */
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0U;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    /* Enable Cortex-M4 DWT cycle counter */
+    (void)dwt_enable_cycle_counter();
 
     s_swd.turnaround = 1U;
     s_swd.data_phase = false;
@@ -134,16 +132,15 @@ void swd_init(void)
 void swd_connect(void)
 {
     /* Switch U10 TMS_DIR HIGH (A->B) before driving PA3 (SWDIO) as output */
-    MAP_GPIOPinWrite(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN, BOARD_TMS_DIR_PIN);
+    gpio_set(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN);
 
     const uint8_t out_pins = BOARD_JTAG_TCK_PIN | BOARD_JTAG_TMS_PIN | BOARD_JTAG_TDI_PIN;
     /* Idle SWCLK LOW per ARM ADIv5 SWD spec (also prevents latching BOOT0=1 on STM32G0) */
-    MAP_GPIOPinWrite(BOARD_JTAG_PORT_BASE, out_pins, BOARD_JTAG_TMS_PIN | BOARD_JTAG_TDI_PIN);
-    MAP_GPIOPinTypeGPIOOutput(BOARD_JTAG_PORT_BASE, out_pins);
-    MAP_GPIOPadConfigSet(BOARD_JTAG_PORT_BASE, out_pins, GPIO_STRENGTH_8MA, GPIO_PIN_TYPE_STD);
+    gpio_write_pins(BOARD_JTAG_PORT_BASE, out_pins, BOARD_JTAG_TMS_PIN | BOARD_JTAG_TDI_PIN);
+    gpio_mode_setup(BOARD_JTAG_PORT_BASE, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, out_pins);
+    gpio_set_output_options(BOARD_JTAG_PORT_BASE, GPIO_OTYPE_PP, GPIO_DRIVE_8MA, GPIO_SLEW_CTL_DISABLE, out_pins);
 
-    MAP_GPIOPinTypeGPIOInput(BOARD_JTAG_PORT_BASE, BOARD_JTAG_TDO_PIN);
-    MAP_GPIOPadConfigSet(BOARD_JTAG_PORT_BASE, BOARD_JTAG_TDO_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
+    gpio_mode_setup(BOARD_JTAG_PORT_BASE, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, BOARD_JTAG_TDO_PIN);
 }
 
 void swd_disconnect(void)
@@ -151,9 +148,8 @@ void swd_disconnect(void)
     const uint8_t jtag_pins = BOARD_JTAG_TCK_PIN | BOARD_JTAG_TMS_PIN | BOARD_JTAG_TDO_PIN | BOARD_JTAG_TDI_PIN;
 
     /* Put PA2..PA5 into high-Z input BEFORE switching U10 TMS_DIR LOW (B->A) */
-    MAP_GPIOPinTypeGPIOInput(BOARD_JTAG_PORT_BASE, jtag_pins);
-    MAP_GPIOPadConfigSet(BOARD_JTAG_PORT_BASE, jtag_pins, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD);
-    MAP_GPIOPinWrite(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN, 0U);
+    gpio_mode_setup(BOARD_JTAG_PORT_BASE, GPIO_MODE_INPUT, GPIO_PUPD_NONE, jtag_pins);
+    gpio_clear(BOARD_TMS_DIR_PORT_BASE, BOARD_TMS_DIR_PIN);
 
     board_srst_set(false);
 }
@@ -186,7 +182,7 @@ uint8_t swd_pins_read(void)
 {
     const uint8_t read_mask =
         BOARD_JTAG_TCK_PIN | BOARD_JTAG_TMS_PIN | BOARD_JTAG_TDO_PIN | BOARD_JTAG_TDI_PIN | BOARD_TARGET_SRST_PIN;
-    uint32_t raw = MAP_GPIOPinRead(BOARD_JTAG_PORT_BASE, read_mask);
+    uint8_t raw = gpio_get(BOARD_JTAG_PORT_BASE, read_mask);
     uint8_t pins = 0U;
 
     if ((raw & BOARD_JTAG_TCK_PIN) != 0U) {
@@ -210,16 +206,16 @@ uint8_t swd_pins_read(void)
 void swd_pins_write(uint8_t pin_out, uint8_t pin_sel)
 {
     if ((pin_sel & SWD_PIN_SWCLK_TCK) != 0U) {
-        MAP_GPIOPinWrite(
+        gpio_write_pins(
             BOARD_JTAG_PORT_BASE, BOARD_JTAG_TCK_PIN, ((pin_out & SWD_PIN_SWCLK_TCK) != 0U) ? BOARD_JTAG_TCK_PIN : 0U);
     }
     if ((pin_sel & SWD_PIN_SWDIO_TMS) != 0U) {
         swd_dio_dir_out();
-        MAP_GPIOPinWrite(
+        gpio_write_pins(
             BOARD_JTAG_PORT_BASE, BOARD_JTAG_TMS_PIN, ((pin_out & SWD_PIN_SWDIO_TMS) != 0U) ? BOARD_JTAG_TMS_PIN : 0U);
     }
     if ((pin_sel & SWD_PIN_TDI) != 0U) {
-        MAP_GPIOPinWrite(
+        gpio_write_pins(
             BOARD_JTAG_PORT_BASE, BOARD_JTAG_TDI_PIN, ((pin_out & SWD_PIN_TDI) != 0U) ? BOARD_JTAG_TDI_PIN : 0U);
     }
     if ((pin_sel & SWD_PIN_NRESET) != 0U) {
@@ -288,20 +284,20 @@ __attribute__((optimize("O2"))) uint8_t swd_transfer(uint8_t request, uint32_t *
             uint32_t val = 0U;
             if (loops == 0U) {
                 for (uint32_t i = 0U; i < 32U; i++) {
-                    HWREG(SWD_REG_TCK) = 0U;
-                    __NOP();
-                    __NOP();
-                    __NOP();
-                    uint32_t bit = HWREG(SWD_REG_TMS);
-                    HWREG(SWD_REG_TCK) = BOARD_JTAG_TCK_PIN;
+                    SWD_DATA_TCK = 0U;
+                    cm_nop();
+                    cm_nop();
+                    cm_nop();
+                    uint32_t bit = SWD_DATA_TMS;
+                    SWD_DATA_TCK = BOARD_JTAG_TCK_PIN;
                     val = (val >> 1U) | (bit << 28U); /* BOARD_JTAG_TMS_PIN == bit 3 */
                 }
             } else {
                 for (uint32_t i = 0U; i < 32U; i++) {
-                    HWREG(SWD_REG_TCK) = 0U;
+                    SWD_DATA_TCK = 0U;
                     swd_delay_half(loops);
-                    uint32_t bit = HWREG(SWD_REG_TMS);
-                    HWREG(SWD_REG_TCK) = BOARD_JTAG_TCK_PIN;
+                    uint32_t bit = SWD_DATA_TMS;
+                    SWD_DATA_TCK = BOARD_JTAG_TCK_PIN;
                     val = (val >> 1U) | (bit << 28U);
                     swd_delay_half(loops);
                 }
@@ -332,10 +328,10 @@ __attribute__((optimize("O2"))) uint8_t swd_transfer(uint8_t request, uint32_t *
             if (loops == 0U) {
                 for (uint32_t i = 0U; i < 32U; i++) {
                     uint32_t dio = (val & 1U) ? BOARD_JTAG_TMS_PIN : 0U;
-                    HWREG(SWD_REG_TCK_TMS) = dio;
-                    __NOP();
-                    __NOP();
-                    HWREG(SWD_REG_TCK_TMS) = dio | BOARD_JTAG_TCK_PIN;
+                    SWD_DATA_TCK_TMS = dio;
+                    cm_nop();
+                    cm_nop();
+                    SWD_DATA_TCK_TMS = dio | BOARD_JTAG_TCK_PIN;
                     val >>= 1U;
                 }
             } else {
