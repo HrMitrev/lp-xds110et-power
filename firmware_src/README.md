@@ -83,10 +83,10 @@ firmware_src/
 ## Build, Flash & Test Commands
 
 ```bash
-# Build firmware (auto-fetches libopencm3 msp432e4 and Black Magic Debug pr/cc23xx; boots in BMP mode by default)
+# Build firmware (auto-fetches libopencm3 msp432e4 and Black Magic Debug pr/cc23xx; boots in Normal mode by default, auto-switching to BMP on GDB packet)
 make -C firmware_src
-# Optional: boot in Normal XDS110/CMSIS-DAP mode or build without BMP
-make -C firmware_src BMP_DEFAULT_MODE=0
+# Optional: boot directly in BMP mode or build without BMP
+make -C firmware_src BMP_DEFAULT_MODE=1
 make -C firmware_src BMP_ENABLE=0
 
 # Format & static analysis
@@ -118,10 +118,11 @@ openocd -f interface/xds110.cfg -c "transport select swd" -f target/stm32g0x.cfg
   --config cc2340r5.ccxml --setting "DebugPassword=Open Sesame!" \
   --setting "FlashEraseSetting=Chip Erase" --flash --verify --run image.hex
 
-# Black Magic Debug Probe (default boot mode; GDB RSP on /dev/ttyBmpGdb, UART/RTT on /dev/ttyBmpTarg)
+# Black Magic Debug Probe (auto-switches to BMP on GDB packet; GDB RSP on /dev/ttyBmpGdb, UART/RTT on /dev/ttyBmpTarg)
 arm-none-eabi-gdb -ex "target extended-remote /dev/ttyBmpGdb" -ex "monitor swd_scan" -ex "attach 1"
-# Switch to Normal mode at runtime for OpenOCD / DSLite / probe-rs (zero USB re-enumeration):
+# Switch between Normal and BMP mode at runtime (zero USB re-enumeration):
 cargo run --release --manifest-path xds110-et/Cargo.toml -- mode normal
+cargo run --release --manifest-path xds110-et/Cargo.toml -- mode bmp
 
 # probe-rs / pyOCD (auto-detects CMSIS-DAP v2 WinUSB)
 probe-rs info --speed 2000

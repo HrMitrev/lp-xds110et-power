@@ -52,9 +52,9 @@ INCLUDES    = -Isrc \
 
 # Black Magic Debug Probe (BMP) build options
 #   BMP_ENABLE=1       Compile & link Black Magic Debug GDB/RTT server (GPLv3)
-#   BMP_DEFAULT_MODE=1 Boot in BMP mode (1, default) or Normal mode (0; auto-switches to BMP on GDB packet)
+#   BMP_DEFAULT_MODE=0 Boot in Normal mode (0, default; auto-switches to BMP on GDB packet) or BMP mode (1)
 BMP_ENABLE       ?= 1
-BMP_DEFAULT_MODE ?= 1
+BMP_DEFAULT_MODE ?= 0
 
 ifeq ($(BMP_ENABLE),0)
 EFFECTIVE_BMP_DEFAULT_MODE := 0
