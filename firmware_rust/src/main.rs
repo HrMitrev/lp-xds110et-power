@@ -38,10 +38,51 @@ pub static FIRMWARE_VERSION: [u8; 4] = [
     FW_VERSION_MAJOR,
 ];
 
+struct AppState {
+    board_ok: bool,
+    led_on: bool,
+    last_toggle_ms: u32,
+}
+
+impl AppState {
+    fn update_leds(&mut self) {
+        let now_ms = board::get_uptime_ms();
+
+        if !self.board_ok {
+            // Fast Red fault blink if board ID or ULPI PHY was not detected.
+            if now_ms.wrapping_sub(self.last_toggle_ms) >= 150 {
+                self.last_toggle_ms = now_ms;
+                self.led_on = !self.led_on;
+                board::led_red_set(self.led_on);
+            }
+        } else {
+            // Slow Green heartbeat while awaiting USB enumeration (Phase 3 adds USB).
+            if now_ms.wrapping_sub(self.last_toggle_ms) >= 500 {
+                self.last_toggle_ms = now_ms;
+                self.led_on = !self.led_on;
+                board::led_green_set(self.led_on);
+            }
+        }
+    }
+}
+
 #[entry]
 fn main() -> ! {
-    // Phase 2+: board::init(), dfu_jump::failsafe_check(), subsystem init, super-loop.
+    board::init();
+    dfu_jump::failsafe_check();
+
+    let hw_version = board::get_hw_version();
+    let ulpi_present = board::has_ulpi_phy();
+    let board_ok = (hw_version == board::HW_VERSION_LP_XDS110ET) && ulpi_present;
+
+    let mut app = AppState {
+        board_ok,
+        led_on: false,
+        last_toggle_ms: board::get_uptime_ms(),
+    };
+
     loop {
+        app.update_leds();
         cortex_m::asm::wfi();
     }
 }
