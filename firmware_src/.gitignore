@@ -2,5 +2,5 @@ build/
 sdk/
 toolchain/
 arch_libs/
-third_party/
+third_party/blackmagic/
 compile_commands.json

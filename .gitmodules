@@ -1,0 +1,4 @@
+[submodule "firmware_src/third_party/libopencm3"]
+	path = firmware_src/third_party/libopencm3
+	url = https://github.com/HrMitrev/libopencm3.git
+	branch = msp432e4

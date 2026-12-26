@@ -44,9 +44,10 @@ firmware_src/
 ├── msp432e401y.ld                  # Linker script (flash offset 0x4000, 256 KiB SRAM)
 ├── scripts/
 │   ├── fetch_bmp.py                # Automated Black Magic Debug (pr/cc23xx branch) downloader
-│   ├── fetch_libopencm3.py         # Automated libopencm3 (msp432e4 branch) downloader
 │   ├── fetch_toolchain.py          # Optional standalone GCC 16 arm-none-eabi fetcher
 │   └── gen_compile_commands.py     # Generates compile_commands.json for clangd
+├── third_party/
+│   └── libopencm3/                 # Git submodule (HrMitrev/libopencm3, msp432e4 branch)
 ├── src/
 │   ├── main.c                      # Super-loop, BCD version (3.0.0.45), subsystem dispatch
 │   ├── board_lp_xds110et.h / .c    # LP-XDS110ET BSP (120 MHz PLL, LEDs, HW ID, nSRST, SysTick, LE helpers)
@@ -83,7 +84,7 @@ firmware_src/
 ## Build, Flash & Test Commands
 
 ```bash
-# Build firmware (auto-fetches libopencm3 msp432e4 and Black Magic Debug pr/cc23xx; boots in Normal mode by default, auto-switching to BMP on GDB packet)
+# Build firmware (initializes libopencm3 submodule and auto-fetches Black Magic Debug pr/cc23xx; boots in Normal mode by default, auto-switching to BMP on GDB packet)
 make -C firmware_src
 # Optional: boot directly in BMP mode or build without BMP
 make -C firmware_src BMP_DEFAULT_MODE=1

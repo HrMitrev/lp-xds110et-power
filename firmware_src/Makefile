@@ -178,7 +178,7 @@ DEPS        = $(OBJS:.o=.d)
 BUILD_CFG_STAMP = $(BUILD_DIR)/.build_config
 BUILD_CFG_SIG   = $(CC)|$(BMP_ENABLE)|$(EFFECTIVE_BMP_DEFAULT_MODE)|$(CFLAGS)|$(BMP_CFLAGS)|$(LDFLAGS)|$(SRCS)|$(BMP_SRCS)
 
-.PHONY: all clean fetch-libopencm3 libopencm3 fetch-bmp bmp fetch-toolchain toolchain inspect flash clang-format compile-commands clangd-check test-hil test-swd FORCE
+.PHONY: all clean libopencm3 fetch-bmp bmp fetch-toolchain toolchain inspect flash clang-format compile-commands clangd-check test-hil test-swd FORCE
 
 all: $(BUILD_DIR)/$(TARGET).bin $(BUILD_DIR)/$(TARGET).hex compile_commands.json
 
@@ -203,8 +203,8 @@ $(BMP_OBJS): $(BUILD_CFG_STAMP) | $(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC) $(BMP_STAMP)
 endif
 
 $(LOCM3_STAMP):
-	$(ECHO) "libopencm3 not found. Fetching msp432e4 branch..."
-	$(Q)$(PYTHON) scripts/fetch_libopencm3.py
+	$(ECHO) "libopencm3 submodule not initialized. Initializing..."
+	$(Q)git -C .. submodule update --init firmware_src/$(LOCM3_DIR)
 
 $(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC): $(LOCM3_IRQ_JSON) | $(LOCM3_STAMP)
 	$(ECHO) "  GEN   libopencm3 msp432/e4 NVIC headers"
@@ -219,8 +219,8 @@ $(BMP_VERSION_H): $(BMP_STAMP) $(BUILD_CFG_STAMP)
 	$(Q)VCS_TAG=$$(git -C third_party/blackmagic describe --always --dirty 2>/dev/null || echo "v2.0-openfw"); \
 		printf '#define FIRMWARE_VERSION "v2.0-%s"\n' "$$VCS_TAG" > $@
 
-fetch-libopencm3 libopencm3:
-	$(Q)$(PYTHON) scripts/fetch_libopencm3.py
+libopencm3:
+	$(Q)git -C .. submodule update --init firmware_src/$(LOCM3_DIR)
 
 fetch-bmp bmp:
 	$(Q)$(PYTHON) scripts/fetch_bmp.py
