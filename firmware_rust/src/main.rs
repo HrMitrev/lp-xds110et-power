@@ -6,6 +6,8 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use core::cell::UnsafeCell;
+
 use cortex_m_rt::entry;
 use lib_rust_cm as _;
 use panic_halt as _;
@@ -45,28 +47,53 @@ struct AppState {
 }
 
 impl AppState {
-    fn update_leds(&mut self) {
-        let now_ms = board::get_uptime_ms();
-
-        if !self.board_ok {
-            // Fast Red fault blink if board ID or ULPI PHY was not detected.
-            if now_ms.wrapping_sub(self.last_toggle_ms) >= 150 {
-                self.last_toggle_ms = now_ms;
-                self.led_on = !self.led_on;
-                board::led_red_set(self.led_on);
-            }
-        } else if usb::device::is_configured() {
-            // Solid Green when USB host has enumerated and configured the probe.
-            board::led_green_set(true);
-        } else {
-            // Slow Green blink while awaiting USB host enumeration.
-            if now_ms.wrapping_sub(self.last_toggle_ms) >= 500 {
-                self.last_toggle_ms = now_ms;
-                self.led_on = !self.led_on;
-                board::led_green_set(self.led_on);
-            }
+    const fn new() -> Self {
+        Self {
+            board_ok: false,
+            led_on: false,
+            last_toggle_ms: 0,
         }
     }
+}
+
+struct AppCell(UnsafeCell<AppState>);
+
+// SAFETY: Accessed exclusively from the single-threaded main super-loop.
+unsafe impl Sync for AppCell {}
+
+static APP: AppCell = AppCell(UnsafeCell::new(AppState::new()));
+
+fn app_update_leds() {
+    let app = unsafe { &mut *APP.0.get() };
+    let now_ms = board::get_uptime_ms();
+
+    if !app.board_ok {
+        // Fast Red fault blink if board ID or ULPI PHY was not detected.
+        if now_ms.wrapping_sub(app.last_toggle_ms) >= 150 {
+            app.last_toggle_ms = now_ms;
+            app.led_on = !app.led_on;
+            board::led_red_set(app.led_on);
+        }
+    } else if usb::device::is_configured() {
+        // Solid Green when USB host has enumerated and configured the probe.
+        board::led_green_set(true);
+    } else {
+        // Slow Green blink while awaiting USB host enumeration.
+        if now_ms.wrapping_sub(app.last_toggle_ms) >= 500 {
+            app.last_toggle_ms = now_ms;
+            app.led_on = !app.led_on;
+            board::led_green_set(app.led_on);
+        }
+    }
+}
+
+/// Cooperative background callback registered with `bmp::mode::init`:
+/// keeps EnergyTrace control, XDS110 mode switch (`0x63`), DFU (`0x26`),
+/// and `CDC0` App UART (`ttyACM0`) running at full speed while BMP waits on GDB.
+fn app_background_poll() {
+    let _ = protocol::xds_cmd::poll();
+    let _ = uart::cdc_uart::poll();
+    app_update_leds();
 }
 
 #[entry]
@@ -87,23 +114,28 @@ fn main() -> ! {
     dap::cmsis_dap::init(&FIRMWARE_VERSION);
     gpio::aux_gpio::init();
     uart::cdc_uart::init();
+    bmp::mode::init(app_background_poll);
     usb::device::init(&FIRMWARE_VERSION);
 
-    let mut app = AppState {
-        board_ok,
-        led_on: false,
-        last_toggle_ms: board::get_uptime_ms(),
-    };
+    unsafe {
+        let app = &mut *APP.0.get();
+        app.board_ok = board_ok;
+        app.led_on = false;
+        app.last_toggle_ms = board::get_uptime_ms();
+    }
 
     loop {
         let mut did_work = protocol::xds_cmd::poll();
+        if bmp::mode::poll() {
+            did_work = true;
+        }
         if uart::cdc_uart::poll() {
             did_work = true;
         }
         if !bmp::mode::is_active() && dap::cmsis_dap::poll() {
             did_work = true;
         }
-        app.update_leds();
+        app_update_leds();
 
         if !did_work {
             cortex_m::asm::wfi();

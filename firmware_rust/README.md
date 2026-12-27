@@ -2,7 +2,7 @@
 
 Clean-room, `#![no_std]` bare-metal Rust port of [`firmware_src/`](../firmware_src/) for the **Texas Instruments LP-XDS110ET** (`MCU101 Rev B`, `MSP432E401YTPDT` @ 120 MHz, `hw_version = 0x23`), built on [`lib-rust-cm`](https://github.com/custom-electronics/lib-rust-cm).
 
-> **Status:** Initial crate scaffold created. Implementation begins with Phase 1 (adding `msp432e4` peripheral bindings and `rt` vector table support to `third_party/lib-rust-cm`).
+> **Status:** Complete and hardware-verified on LP-XDS110ET (`LS4205CD`) across all 7 phases (pure-Rust Normal mode + optional `--features bmp` Black Magic Debug GDB/RTT server).
 
 ## Prerequisites
 
@@ -10,14 +10,17 @@ Clean-room, `#![no_std]` bare-metal Rust port of [`firmware_src/`](../firmware_s
 rustup target add thumbv7em-none-eabihf
 ```
 
-## Planned Build & Flash Workflow
+## Build & Flash Workflow
 
 ```bash
-# Build pure-Rust firmware (Normal mode: XDS110, CMSIS-DAP v2, EnergyTrace HDR, Dual CDC UART, Aux GPIO)
+# Pure-Rust firmware (Normal mode: XDS110, CMSIS-DAP v2, EnergyTrace HDR, Dual CDC UART, Aux GPIO)
 (cd firmware_rust && cargo build --release)
 
-# Build with optional Black Magic Debug GDB/RTT server (Phase 7)
+# Hybrid build with Black Magic Debug GDB/RTT server (boots in Normal mode; auto-switches to BMP on GDB packet)
 (cd firmware_rust && cargo build --release --features bmp)
+
+# Hybrid build booting directly in BMP mode
+(cd firmware_rust && cargo build --release --features default-bmp-mode)
 
 # Convert ELF -> BIN and flash via xds110-et DFU tool
 arm-none-eabi-objcopy -O binary \
