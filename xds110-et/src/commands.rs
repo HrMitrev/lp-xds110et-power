@@ -198,20 +198,26 @@ pub fn dfu_serial(serial: Option<String>, suffix_only: bool, reset: bool) -> Cmd
             println!("Current Serial Number: {curr_serial}");
         }
         Some(s) => {
+            if !s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                return Err(
+                    format!("Serial number must contain only printable ASCII: '{s}'").into(),
+                );
+            }
             let final_serial = if suffix_only {
                 if s.len() != 4 {
-                    return Err(format!("Suffix must be exactly 4 characters, got '{}'", s).into());
+                    return Err(format!("Suffix must be exactly 4 characters, got '{s}'").into());
                 }
-                let prefix = if curr_serial.len() >= 4 {
-                    &curr_serial[0..4]
+                let prefix: String = curr_serial.chars().take(4).collect();
+                let prefix = if prefix.len() == 4 && prefix.is_ascii() {
+                    prefix
                 } else {
-                    "LS42"
+                    "LS42".to_string()
                 };
                 format!("{prefix}{s}")
             } else {
                 if s.len() != 8 {
                     return Err(
-                        format!("Serial number must be exactly 8 characters, got '{}'", s).into(),
+                        format!("Serial number must be exactly 8 characters, got '{s}'").into(),
                     );
                 }
                 s

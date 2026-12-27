@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 use crate::config;
 
@@ -105,9 +105,13 @@ pub enum Commands {
         #[arg(short = 'n', long = "suffix")]
         suffix_only: bool,
 
-        /// Reset the probe back to runtime mode after setting serial
-        #[arg(short = 'r', long = "reset", default_value_t = true)]
+        /// Reset the probe back to runtime mode after setting serial (default)
+        #[arg(short = 'r', long = "reset", action = ArgAction::SetTrue, overrides_with = "no_reset")]
         reset: bool,
+
+        /// Stay in DFU bootloader mode instead of resetting back to runtime mode
+        #[arg(long = "no-reset", action = ArgAction::SetTrue, overrides_with = "reset")]
+        no_reset: bool,
     },
 
     /// Set probe configuration (1 = Standard, 2 = Drag-n-Drop, 4 = CMSIS-DAP 2.0, 5 = EVM)
@@ -115,9 +119,13 @@ pub enum Commands {
         /// Configuration number (1, 2, 4, 5)
         config: u32,
 
-        /// Reset the probe back to runtime mode after setting configuration
-        #[arg(short = 'r', long = "reset", default_value_t = true)]
+        /// Reset the probe back to runtime mode after setting configuration (default)
+        #[arg(short = 'r', long = "reset", action = ArgAction::SetTrue, overrides_with = "no_reset")]
         reset: bool,
+
+        /// Stay in DFU bootloader mode instead of resetting back to runtime mode
+        #[arg(long = "no-reset", action = ArgAction::SetTrue, overrides_with = "reset")]
+        no_reset: bool,
     },
 
     /// Flash firmware .bin file to the probe using USB DFU
@@ -125,8 +133,46 @@ pub enum Commands {
         /// Path to firmware binary file (e.g. firmware_3.0.0.41.bin)
         file: PathBuf,
 
-        /// Reset the probe back to runtime mode after flashing
-        #[arg(short = 'r', long = "reset", default_value_t = true)]
+        /// Reset the probe back to runtime mode after flashing (default)
+        #[arg(short = 'r', long = "reset", action = ArgAction::SetTrue, overrides_with = "no_reset")]
         reset: bool,
+
+        /// Stay in DFU bootloader mode instead of resetting back to runtime mode
+        #[arg(long = "no-reset", action = ArgAction::SetTrue, overrides_with = "reset")]
+        no_reset: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dfu_flash_reset_defaults_true_and_supports_no_reset() {
+        let cli = Cli::try_parse_from(["xds110-et", "dfu-flash", "fw.bin"]).unwrap();
+        match cli.command {
+            Some(Commands::DfuFlash { no_reset, .. }) => assert!(!no_reset),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xds110-et", "dfu-flash", "-r", "fw.bin"]).unwrap();
+        match cli.command {
+            Some(Commands::DfuFlash { no_reset, .. }) => assert!(!no_reset),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xds110-et", "dfu-flash", "--no-reset", "fw.bin"]).unwrap();
+        match cli.command {
+            Some(Commands::DfuFlash { no_reset, .. }) => assert!(no_reset),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Last flag wins
+        let cli =
+            Cli::try_parse_from(["xds110-et", "dfu-flash", "--no-reset", "-r", "fw.bin"]).unwrap();
+        match cli.command {
+            Some(Commands::DfuFlash { no_reset, .. }) => assert!(!no_reset),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

@@ -9,8 +9,6 @@
 //! - Flashing application firmware `.bin` (starting at 0x4000)
 //! - Resetting probe back to runtime mode
 
-#![allow(dead_code, unused_variables)]
-
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +17,6 @@ use rusb::{Context, Device, DeviceHandle, UsbContext};
 
 use crate::config::{CMD_IF, CMD_OUT_EP, PID as RUNTIME_PID, VID as RUNTIME_VID};
 
-#[allow(dead_code)]
 /// Known USB IDs for XDS110 in DFU mode
 pub const DFU_DEVICE_IDS: &[(u16, u16)] = &[
     (0x1CBE, 0x00FF), // Luminary Micro / TI Stellaris ROM DFU Bootloader
@@ -27,34 +24,41 @@ pub const DFU_DEVICE_IDS: &[(u16, u16)] = &[
     (0x1CBE, 0x029E), // Tiva DFU fallback
 ];
 
-#[allow(dead_code)]
 /// USB DFU Request Codes (Control Endpoint 0)
+#[allow(dead_code)]
 pub const DFU_DETACH: u8 = 0;
 pub const DFU_DNLOAD: u8 = 1;
 pub const DFU_UPLOAD: u8 = 2;
 pub const DFU_GETSTATUS: u8 = 3;
 pub const DFU_CLRSTATUS: u8 = 4;
+#[allow(dead_code)]
 pub const DFU_GETSTATE: u8 = 5;
+#[allow(dead_code)]
 pub const DFU_ABORT: u8 = 6;
 
-#[allow(dead_code)]
 /// TI Stellaris / Luminary Micro DFU Commands (sent via DFU_DNLOAD block 0)
 pub const DFU_CMD_PROG: u8 = 0x01;
 pub const DFU_CMD_READ: u8 = 0x02;
+#[allow(dead_code)]
 pub const DFU_CMD_CHECK: u8 = 0x03;
+#[allow(dead_code)]
 pub const DFU_CMD_ERASE: u8 = 0x04;
 pub const DFU_CMD_INFO: u8 = 0x05;
 pub const DFU_CMD_BIN: u8 = 0x06;
 pub const DFU_CMD_RESET: u8 = 0x07;
 
-#[allow(dead_code)]
 /// DFU States according to USB DFU specification
+#[allow(dead_code)]
 pub const DFU_STATE_APP_IDLE: u8 = 0;
 pub const DFU_STATE_DFU_IDLE: u8 = 2;
+#[allow(dead_code)]
 pub const DFU_STATE_DFU_DNLOAD_SYNC: u8 = 3;
+#[allow(dead_code)]
 pub const DFU_STATE_DFU_DNBUSY: u8 = 4;
 pub const DFU_STATE_DFU_DNLOAD_IDLE: u8 = 5;
+#[allow(dead_code)]
 pub const DFU_STATE_DFU_MANIFEST: u8 = 7;
+#[allow(dead_code)]
 pub const DFU_STATE_DFU_UPLOAD_IDLE: u8 = 9;
 pub const DFU_STATE_DFU_ERROR: u8 = 10;
 
@@ -109,6 +113,7 @@ impl From<std::io::Error> for DfuError {
 }
 
 /// Status structure returned by DFU_GETSTATUS
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct DfuStatus {
     pub status: u8,
@@ -118,6 +123,7 @@ pub struct DfuStatus {
 }
 
 /// Device info returned by DFU_CMD_INFO
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct DfuDeviceInfo {
     pub block_size: u32,
@@ -128,9 +134,41 @@ pub struct DfuDeviceInfo {
     pub last_block_addr: u32,
 }
 
+impl DfuDeviceInfo {
+    /// Maximum firmware size that fits in application flash without overwriting the
+    /// preserved serial/config sector at `last_block_addr`.
+    pub fn max_app_size(&self) -> usize {
+        self.last_block_addr.saturating_sub(self.app_start_addr) as usize
+    }
+}
+
+fn decode_config_word(cfg_raw: u32) -> u32 {
+    if (cfg_raw & 0xFFFF_0000) == CONFIG_MAGIC_MASK {
+        cfg_raw & 0xFFFF
+    } else {
+        1
+    }
+}
+
+fn validate_printable_ascii_serial(s: &str) -> Result<&[u8], DfuError> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 8 || !bytes.iter().all(|b| (0x20..=0x7E).contains(b)) {
+        return Err(DfuError::InvalidSerial(
+            "Serial number must be exactly 8 printable ASCII characters".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 pub struct DfuDevice {
     handle: DeviceHandle<Context>,
     pub info: DfuDeviceInfo,
+}
+
+impl Drop for DfuDevice {
+    fn drop(&mut self) {
+        let _ = self.handle.release_interface(0);
+    }
 }
 
 impl DfuDevice {
@@ -206,6 +244,7 @@ impl DfuDevice {
     }
 
     /// Abort current operation and return to dfuIDLE.
+    #[allow(dead_code)]
     pub fn abort(&self) -> Result<(), DfuError> {
         let timeout = Duration::from_millis(1000);
         let _ = self
@@ -257,15 +296,21 @@ impl DfuDevice {
 
         let mut buf = [0u8; 20];
         let timeout = Duration::from_millis(1000);
-        self.handle
+        let got = self
+            .handle
             .read_control(0xA1, DFU_UPLOAD, 2, 0, &mut buf, timeout)?;
+        if got < 20 {
+            return Err(DfuError::Protocol(format!(
+                "DFU_CMD_INFO returned {got} bytes (expected 20)"
+            )));
+        }
 
         let block_size = u16::from_le_bytes([buf[0], buf[1]]) as u32;
         let total_flash = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
         let app_start = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
 
         let block_sz = if block_size > 0 { block_size } else { 16384 };
-        let flash_sz = if total_flash > 0 {
+        let flash_sz = if total_flash >= block_sz {
             total_flash
         } else {
             0x100000
@@ -275,7 +320,7 @@ impl DfuDevice {
         } else {
             APP_START_ADDR
         };
-        let num_blocks = flash_sz / block_sz;
+        let num_blocks = (flash_sz / block_sz).max(1);
         let last_block_addr = (num_blocks - 1) * block_sz;
 
         let info = DfuDeviceInfo {
@@ -327,11 +372,14 @@ impl DfuDevice {
             block_seq = block_seq.wrapping_add(1);
         }
 
-        if raw_buf.len() < 8 {
-            return Err(DfuError::Protocol("Flash read returned no data".into()));
+        if raw_buf.len() < total_to_read {
+            return Err(DfuError::Protocol(format!(
+                "Truncated flash read at 0x{start_addr:08x}: got {} of {total_to_read} bytes",
+                raw_buf.len()
+            )));
         }
 
-        Ok(raw_buf[8..].to_vec())
+        Ok(raw_buf[8..total_to_read].to_vec())
     }
 
     /// Program a flash memory region with provided data.
@@ -410,11 +458,7 @@ impl DfuDevice {
             .to_string();
 
         let cfg_raw = u32::from_le_bytes([block[16], block[17], block[18], block[19]]);
-        let config = if (cfg_raw & 0xFFFF_0000) == CONFIG_MAGIC_MASK {
-            cfg_raw & 0xFFFF
-        } else {
-            1
-        };
+        let config = decode_config_word(cfg_raw);
 
         Ok((serial, config))
     }
@@ -428,17 +472,9 @@ impl DfuDevice {
         let last_addr = self.info.last_block_addr;
         // Read full 1024-byte block to preserve anything else in the sector
         let mut block = self.read_flash(last_addr, TRANSFER_CHUNK_SIZE)?;
-        if block.len() < TRANSFER_CHUNK_SIZE {
-            block.resize(TRANSFER_CHUNK_SIZE, 0xFF);
-        }
 
         if let Some(s) = new_serial {
-            let bytes = s.as_bytes();
-            if bytes.len() != 8 {
-                return Err(DfuError::InvalidSerial(
-                    "Serial number must be exactly 8 ASCII characters".into(),
-                ));
-            }
+            let bytes = validate_printable_ascii_serial(s)?;
             block[0..8].copy_from_slice(bytes);
         }
 
@@ -452,7 +488,8 @@ impl DfuDevice {
         let serial = String::from_utf8_lossy(&block[0..8])
             .trim_matches(char::from(0))
             .to_string();
-        let config = u32::from_le_bytes([block[16], block[17], block[18], block[19]]) & 0xFFFF;
+        let cfg_raw = u32::from_le_bytes([block[16], block[17], block[18], block[19]]);
+        let config = decode_config_word(cfg_raw);
         Ok((serial, config))
     }
 
@@ -539,6 +576,15 @@ pub fn flash_firmware_file(path: &Path, reset_after: bool) -> Result<(), DfuErro
     }
 
     let dfu = ensure_dfu_mode()?;
+    let max_size = dfu.info.max_app_size();
+    if firmware_bytes.len() > max_size {
+        return Err(DfuError::Protocol(format!(
+            "Firmware binary ({} bytes) exceeds application flash region ({max_size} bytes; preserves info block at 0x{:08x})",
+            firmware_bytes.len(),
+            dfu.info.last_block_addr
+        )));
+    }
+
     println!(
         "Flashing {} ({} bytes) starting at 0x{:08x}...",
         path.display(),
@@ -563,4 +609,37 @@ pub fn flash_firmware_file(path: &Path, reset_after: bool) -> Result<(), DfuErro
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_config_word() {
+        assert_eq!(decode_config_word(CONFIG_MAGIC_MASK | 4), 4);
+        assert_eq!(decode_config_word(0xFFFF_FFFF), 1);
+        assert_eq!(decode_config_word(0x0000_0005), 1);
+    }
+
+    #[test]
+    fn test_validate_printable_ascii_serial() {
+        assert!(validate_printable_ascii_serial("LS4205CD").is_ok());
+        assert!(validate_printable_ascii_serial("SHORT").is_err());
+        assert!(validate_printable_ascii_serial("LS42\n5CD").is_err());
+        assert!(validate_printable_ascii_serial("LS42\u{00E9}CD").is_err());
+    }
+
+    #[test]
+    fn test_max_app_size_preserves_info_block() {
+        let info = DfuDeviceInfo {
+            block_size: 16384,
+            flash_start_addr: 0x4000,
+            total_flash_size: 0x10_0000,
+            app_start_addr: 0x4000,
+            num_blocks: 64,
+            last_block_addr: 0x000F_C000,
+        };
+        assert_eq!(info.max_app_size(), 0x000F_8000);
+    }
 }

@@ -46,10 +46,13 @@ fn main() -> commands::CmdResult {
         Some(Commands::DfuSerial {
             serial,
             suffix_only,
-            reset,
-        }) => commands::dfu_serial(serial, suffix_only, reset),
-        Some(Commands::DfuConfig { config, reset }) => commands::dfu_config(config, reset),
-        Some(Commands::DfuFlash { file, reset }) => commands::dfu_flash(&file, reset),
+            no_reset,
+            ..
+        }) => commands::dfu_serial(serial, suffix_only, !no_reset),
+        Some(Commands::DfuConfig {
+            config, no_reset, ..
+        }) => commands::dfu_config(config, !no_reset),
+        Some(Commands::DfuFlash { file, no_reset, .. }) => commands::dfu_flash(&file, !no_reset),
         None => commands::live_gui(),
     }
 }
