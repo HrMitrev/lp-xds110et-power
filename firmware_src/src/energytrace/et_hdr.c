@@ -167,6 +167,19 @@ static void et_dma_configure_tx_trigger(void)
     gpio_enable_dma_trigger(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
 }
 
+static void et_ssi1_reset_and_config(void)
+{
+    sysctl_periph_reset(BOARD_ET_SSI_PERIPH);
+    sysctl_delay(16U);
+    sysctl_periph_clear_reset(BOARD_ET_SSI_PERIPH);
+    while (!sysctl_periph_is_ready(BOARD_ET_SSI_PERIPH)) {
+    }
+    ssi_disable(BOARD_ET_SSI_BASE);
+    ssi_set_clock_source(BOARD_ET_SSI_BASE, SSI_CC_CS_SYSCLK);
+    ssi_config(
+        BOARD_ET_SSI_BASE, board_get_sys_clock_hz(), SSI_PROTO_MOTO_MODE_1, SSI_MODE_MASTER, ET_SSI_BITRATE_HZ, 8U);
+}
+
 static void et_dma_stop_all(void)
 {
     et_adc_start_pin_set(false);
@@ -175,10 +188,17 @@ static void et_dma_stop_all(void)
     nvic_disable_irq(NVIC_SSI1_IRQ);
 
     gpio_disable_dma_interrupt(BOARD_ET_DRDY_PORT_BASE);
-    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
     gpio_disable_dma_trigger(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
+    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
+    gpio_clear_interrupt_flag(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
 
     udma_channel_disable(UDMA_CH5_GPIOB);
+
+    uint32_t guard = 10000U;
+    while (ssi_is_busy(BOARD_ET_SSI_BASE) && (guard > 0U)) {
+        guard--;
+    }
+
     udma_channel_disable(UDMA_CH24_SSI1RX);
 
     ssi_disable_interrupts(BOARD_ET_SSI_BASE, SSI_INT_DMARX);
@@ -186,13 +206,21 @@ static void et_dma_stop_all(void)
     ssi_disable_dma(BOARD_ET_SSI_BASE, SSI_DMACTL_RXDMAE | SSI_DMACTL_TXDMAE);
     ssi_disable(BOARD_ET_SSI_BASE);
 
+    et_ssi1_drain_rx_fifo();
+
+    board_delay_us(30U);
+    gpio_clear_interrupt_flag(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
+
     s_et.dma_mode = ET_DMA_IDLE;
 }
 
 static void et_dma_start_capture(et_dma_mode_t mode)
 {
     et_dma_stop_all();
-    et_ssi1_drain_rx_fifo();
+    et_ssi1_reset_and_config();
+
+    gpio_clear_interrupt_flag(BOARD_ET_DRDY_PORT_BASE, BOARD_ET_DRDY_PIN);
+    gpio_clear_dma_interrupt_flag(BOARD_ET_DRDY_PORT_BASE);
 
     s_et.dma_mode = mode;
     s_et.cal_capture_done = false;

@@ -274,6 +274,21 @@ fn dma_configure_tx_trigger() {
     gpio::enable_dma_trigger(board::ET_DRDY_PORT_BASE, board::ET_DRDY_PIN);
 }
 
+fn ssi1_reset_and_config() {
+    systemcontrol::periph_reset_pulse(board::ET_SSI_PERIPH);
+    while !systemcontrol::periph_is_ready(board::ET_SSI_PERIPH) {}
+    ssi::disable(board::ET_SSI_BASE);
+    ssi::set_clock_source(board::ET_SSI_BASE, ssi::CC_CS_SYSCLK);
+    ssi::config(
+        board::ET_SSI_BASE,
+        board::get_sys_clock_hz(),
+        SsiProtocol::MotoMode1,
+        SsiMode::Master,
+        SSI_BITRATE_HZ,
+        8,
+    );
+}
+
 fn dma_stop_all() {
     adc_start_pin_set(false);
 
@@ -281,10 +296,19 @@ fn dma_stop_all() {
     nvic::disable_irq(Interrupt::SSI1);
 
     gpio::disable_dma_interrupt(board::ET_DRDY_PORT_BASE);
-    gpio::clear_dma_interrupt_flag(board::ET_DRDY_PORT_BASE);
     gpio::disable_dma_trigger(board::ET_DRDY_PORT_BASE, board::ET_DRDY_PIN);
+    gpio::clear_dma_interrupt_flag(board::ET_DRDY_PORT_BASE);
+    gpio::clear_interrupt_flag(board::ET_DRDY_PORT_BASE, board::ET_DRDY_PIN);
 
     udma::channel_disable(udma::CH5_GPIOB);
+
+    // Let any in-flight 4-byte SSI1 burst finish (<= 3 us) so neither the
+    // SSI1 TX FIFO nor the ADS127L01 shift register stops mid-frame.
+    let mut guard = 10_000u32;
+    while ssi::is_busy(board::ET_SSI_BASE) && guard > 0 {
+        guard -= 1;
+    }
+
     udma::channel_disable(udma::CH24_SSI1RX);
 
     ssi::disable_interrupts(board::ET_SSI_BASE, ssi::INT_DMARX);
@@ -292,12 +316,24 @@ fn dma_stop_all() {
     ssi::disable_dma(board::ET_SSI_BASE, ssi::DMACTL_RXDMAE | ssi::DMACTL_TXDMAE);
     ssi::disable(board::ET_SSI_BASE);
 
+    ssi1_drain_rx_fifo();
+
+    // Allow any in-progress ADS127L01 conversion to finish asserting nDRDY
+    // before clearing edge latches for the next capture.
+    board::delay_us(30);
+    gpio::clear_interrupt_flag(board::ET_DRDY_PORT_BASE, board::ET_DRDY_PIN);
+
     DMA_MODE.store(DMA_IDLE, Ordering::Release);
 }
 
 fn dma_start_capture(mode: u8) {
     dma_stop_all();
-    ssi1_drain_rx_fifo();
+    // Hardware-reset SSI1 so TX/RX FIFOs and shift register are guaranteed
+    // empty (prevents 1..3 leftover dummy bytes shifting 4-byte ADC frames).
+    ssi1_reset_and_config();
+
+    gpio::clear_interrupt_flag(board::ET_DRDY_PORT_BASE, board::ET_DRDY_PIN);
+    gpio::clear_dma_interrupt_flag(board::ET_DRDY_PORT_BASE);
 
     CAL_CAPTURE_DONE.store(false, Ordering::Release);
     DMA_MODE.store(mode, Ordering::Release);
@@ -535,16 +571,7 @@ pub fn init() {
         board::ET_DRDY_PIN,
     );
 
-    ssi::disable(board::ET_SSI_BASE);
-    ssi::set_clock_source(board::ET_SSI_BASE, ssi::CC_CS_SYSCLK);
-    ssi::config(
-        board::ET_SSI_BASE,
-        board::get_sys_clock_hz(),
-        SsiProtocol::MotoMode1,
-        SsiMode::Master,
-        SSI_BITRATE_HZ,
-        8,
-    );
+    ssi1_reset_and_config();
 
     unsafe {
         nvic::set_priority(Interrupt::GPIOB, board::nvic_prio(GPIOB_IRQ_PRIO));
