@@ -11,6 +11,7 @@ use rusb::{Context, DeviceHandle};
 use crate::config::{CMD_TIMEOUT_MS, DATA_IN_EP};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
+const READ_BUF_SIZE: usize = 0x8000;
 const CHANNEL_DEPTH: usize = 2048;
 
 pub type Chunk = Result<Vec<u8>, rusb::Error>;
@@ -48,7 +49,7 @@ impl Drop for ReaderThread {
 }
 
 fn read_loop(dev: &DeviceHandle<Context>, tx: &Sender<Chunk>, stop: &AtomicBool) {
-    let mut buf = vec![0u8; 0x4000];
+    let mut buf = vec![0u8; READ_BUF_SIZE];
     let mut last_data = Instant::now();
     let give_up_after = Duration::from_millis(CMD_TIMEOUT_MS);
 
@@ -66,6 +67,11 @@ fn read_loop(dev: &DeviceHandle<Context>, tx: &Sender<Chunk>, stop: &AtomicBool)
 
         match err {
             rusb::Error::Timeout => {}
+            rusb::Error::NoDevice => {
+                // Probe was physically unplugged; report immediately instead of waiting 4 s
+                send_unless_stopped(tx, Err(err), stop);
+                return;
+            }
             rusb::Error::Pipe => {
                 // Endpoint stall/halt: clear halt and attempt to resume
                 let _ = dev.clear_halt(DATA_IN_EP);

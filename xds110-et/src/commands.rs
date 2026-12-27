@@ -23,7 +23,7 @@ const GUI_CHANNEL_DEPTH: usize = 256;
 const CTRL_CHANNEL_DEPTH: usize = 16;
 
 pub fn info() -> CmdResult {
-    let probe = Xds110::open()?;
+    let probe = Xds110::open_cmd_only()?;
     probe.cmd(CMD_CONNECT, &[], 2)?;
     let ver = probe.version()?;
     let (hw, extra) = probe.hw_info()?;
@@ -34,7 +34,7 @@ pub fn info() -> CmdResult {
 }
 
 pub fn version() -> CmdResult {
-    let probe = Xds110::open()?;
+    let probe = Xds110::open_cmd_only()?;
     probe.cmd(CMD_CONNECT, &[], 2)?;
     let ver = probe.version()?;
     println!("{ver}");
@@ -43,7 +43,7 @@ pub fn version() -> CmdResult {
 }
 
 pub fn probe_mode(action: ModeAction) -> CmdResult {
-    let probe = Xds110::open()?;
+    let probe = Xds110::open_cmd_only()?;
     let status = match action {
         ModeAction::Status => probe.probe_mode_get()?,
         ModeAction::Normal => probe.probe_mode_set(ProbeMode::Normal)?,
@@ -70,7 +70,7 @@ pub fn raw(bytes: &[String]) -> CmdResult {
         .collect::<Result<Vec<u8>, _>>()?;
     let (&cmd, args) = parsed.split_first().ok_or("no command byte given")?;
 
-    let probe = Xds110::open()?;
+    let probe = Xds110::open_cmd_only()?;
     let rsp = probe.cmd(cmd, args, 2)?;
     let hex: String = rsp.iter().map(|b| format!("{b:02x}")).collect();
     println!("{hex}");
@@ -104,9 +104,11 @@ pub fn capture_headless(
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     register_exit_hooks(Arc::clone(&stop_signal));
-    let _exit_guard = ProbeExitGuard::new(Arc::clone(&stop_signal));
+    let exit_guard = ProbeExitGuard::new(Arc::clone(&stop_signal));
 
-    capture::run_capture(config, stop_signal, None, None)
+    let res = capture::run_capture(config, stop_signal, None, None);
+    exit_guard.disarm();
+    res
 }
 
 pub fn view_file(path: &Path) -> CmdResult {
@@ -126,9 +128,9 @@ pub fn view_file(path: &Path) -> CmdResult {
 pub fn live_gui() -> CmdResult {
     let stop_signal = Arc::new(AtomicBool::new(false));
 
-    // Guarantee CMD 0x02 (disconnect) is sent however the process exits
+    // Guarantee CMD 0x02 (disconnect) is sent on abnormal exit
     register_exit_hooks(Arc::clone(&stop_signal));
-    let _exit_guard = ProbeExitGuard::new(Arc::clone(&stop_signal));
+    let exit_guard = ProbeExitGuard::new(Arc::clone(&stop_signal));
 
     // Decimated display points flow USB -> GUI; control commands (Reset MCU) flow GUI -> USB
     let (tx, rx) = bounded(GUI_CHANNEL_DEPTH);
@@ -149,6 +151,7 @@ pub fn live_gui() -> CmdResult {
     let gui_res = gui::launch_gui(app);
 
     stop_signal.store(true, Ordering::SeqCst);
+    exit_guard.disarm();
     gui_res
 }
 

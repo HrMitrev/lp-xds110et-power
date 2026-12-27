@@ -74,6 +74,7 @@ pub fn stream_session<W: Write>(
     let stream_start = Instant::now();
 
     let mut parser = FrameParser::new();
+    let mut warned_bad_status = false;
     let mut decimator = GuiDecimator::new(stats.total_samples);
     let mut last_status = Instant::now();
     let mut timeline_samples =
@@ -100,7 +101,12 @@ pub fn stream_session<W: Write>(
         };
 
         parser.push_chunk(&chunk);
-        for (lost, samples) in parser.parse_next_frames() {
+        let mut reached_limit = false;
+        parser.parse_each(|lost, samples| -> Result<(), SessionError> {
+            if reached_limit {
+                return Ok(());
+            }
+
             if lost > 0 {
                 stats.frames_lost += lost;
                 let lost_samples = lost as u64 * crate::config::SAMPLES_PER_FRAME as u64;
@@ -135,8 +141,19 @@ pub fn stream_session<W: Write>(
             writer.add_samples(taken).map_err(SessionError::Log)?;
 
             if env.max_samples.is_some_and(|max| timeline_samples >= max) {
-                return Ok(true);
+                reached_limit = true;
             }
+            Ok(())
+        })?;
+        if !warned_bad_status && parser.bad_status_samples() > 0 {
+            warned_bad_status = true;
+            eprintln!(
+                "\nWarning: detected {} ADC samples with non-zero status low nibble (possible SPI/DMA byte misalignment)",
+                parser.bad_status_samples()
+            );
+        }
+        if reached_limit {
+            return Ok(true);
         }
 
         if last_status.elapsed() >= STATUS_INTERVAL {

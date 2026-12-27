@@ -61,41 +61,54 @@ impl From<ProtocolError> for ProbeError {
 
 pub struct Xds110 {
     handle: Arc<DeviceHandle<Context>>,
+    has_data_if: bool,
     shut_down: AtomicBool,
 }
 
 impl Xds110 {
-    /// Open the XDS110 probe, set its configuration, and claim interfaces.
+    /// Open the XDS110 probe and claim both command (IF 2) and EnergyTrace data (IF 6) interfaces.
     pub fn open() -> Result<Self, ProbeError> {
+        Self::open_internal(true)
+    }
+
+    /// Open the XDS110 probe claiming only the command interface (IF 2).
+    /// Avoids conflicting with another tool streaming on IF 6.
+    pub fn open_cmd_only() -> Result<Self, ProbeError> {
+        Self::open_internal(false)
+    }
+
+    fn open_internal(claim_data_if: bool) -> Result<Self, ProbeError> {
         let context = Context::new()?;
         let handle = Self::find_device(&context)?;
 
         // Ensure active configuration is set
-        if handle.active_configuration().unwrap_or(0) != 1 {
-            if let Err(e) = handle.set_active_configuration(1) {
-                // Some platforms / OS drivers return Busy if already configured, which is fine
-                if e != rusb::Error::Busy {
-                    // If it's not busy, check active config
-                    let active = handle.active_configuration().unwrap_or(0);
-                    if active == 0 {
-                        return Err(ProbeError::ConfigurationFailed(format!(
-                            "Failed to set configuration: {e}"
-                        )));
-                    }
-                }
+        if handle.active_configuration().unwrap_or(0) != 1
+            && let Err(e) = handle.set_active_configuration(1)
+            && e != rusb::Error::Busy
+        {
+            let active = handle.active_configuration().unwrap_or(0);
+            if active == 0 {
+                return Err(ProbeError::ConfigurationFailed(format!(
+                    "Failed to set configuration: {e}"
+                )));
             }
         }
 
         // Try detaching kernel drivers (supported on Linux, no-op/ignored on Windows WinUSB)
         let _ = handle.detach_kernel_driver(CMD_IF);
-        let _ = handle.detach_kernel_driver(DATA_IF);
-
-        // Claim command and data interfaces
         handle.claim_interface(CMD_IF)?;
-        handle.claim_interface(DATA_IF)?;
+
+        if claim_data_if {
+            let _ = handle.detach_kernel_driver(DATA_IF);
+            if let Err(e) = handle.claim_interface(DATA_IF) {
+                let _ = handle.release_interface(CMD_IF);
+                return Err(e.into());
+            }
+        }
 
         Ok(Self {
             handle: Arc::new(handle),
+            has_data_if: claim_data_if,
             shut_down: AtomicBool::new(false),
         })
     }
@@ -109,34 +122,75 @@ impl Xds110 {
         Arc::clone(&self.handle)
     }
 
-    /// Send a command and wait for the response, with automatic retries.
+    /// Drain any stale response bytes from the command IN endpoint before retrying.
+    fn drain_cmd_in(&self) {
+        let mut junk = [0u8; 0x1100];
+        let short = Duration::from_millis(20);
+        while self.handle.read_bulk(CMD_IN_EP, &mut junk, short).is_ok() {}
+    }
+
+    /// Send a command and wait for the response, with automatic retries on transient USB/framing errors.
     pub fn cmd(&self, cmd: u8, args: &[u8], retries: usize) -> Result<Vec<u8>, ProbeError> {
         let request = encode_command(cmd, args);
         let timeout = Duration::from_millis(CMD_TIMEOUT_MS);
         let mut resp_buf = [0u8; 0x1100];
+        let attempts = retries.max(1);
 
-        let mut last_err = None;
-        for _ in 0..retries.max(1) {
+        let mut last_err: Option<ProbeError> = None;
+        for attempt in 0..attempts {
             match self.handle.write_bulk(CMD_OUT_EP, &request, timeout) {
-                Ok(_) => match self.handle.read_bulk(CMD_IN_EP, &mut resp_buf, timeout) {
-                    Ok(n) => return Ok(decode_response(cmd, &resp_buf[..n])?),
-                    Err(e) => last_err = Some(e),
-                },
-                Err(e) => last_err = Some(e),
+                Ok(written) if written == request.len() => {
+                    match self.handle.read_bulk(CMD_IN_EP, &mut resp_buf, timeout) {
+                        Ok(n) => match decode_response(cmd, &resp_buf[..n]) {
+                            Ok(data) => return Ok(data),
+                            Err(e @ ProtocolError::CommandFailed { .. }) => return Err(e.into()),
+                            Err(e) => {
+                                last_err = Some(e.into());
+                                if attempt + 1 < attempts {
+                                    self.drain_cmd_in();
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            last_err = Some(e.into());
+                            if attempt + 1 < attempts {
+                                self.drain_cmd_in();
+                            }
+                        }
+                    }
+                }
+                Ok(written) => {
+                    last_err = Some(ProbeError::Protocol(ProtocolError::InvalidResponse(
+                        format!(
+                            "Short USB write for cmd 0x{cmd:02x}: {written}/{} bytes",
+                            request.len()
+                        ),
+                    )));
+                    if attempt + 1 < attempts {
+                        self.drain_cmd_in();
+                    }
+                }
+                Err(e) => {
+                    if e == rusb::Error::NoDevice {
+                        return Err(e.into());
+                    }
+                    last_err = Some(e.into());
+                }
             }
         }
 
-        Err(last_err
-            .map(ProbeError::from)
-            .unwrap_or(ProbeError::Timeout))
+        Err(last_err.unwrap_or(ProbeError::Timeout))
     }
 
     /// Stop a stream possibly left running by a killed process, then drain stale sample data.
     /// Bounded in time: a probe that is still streaming would otherwise never run dry.
     pub fn drain_data(&self) {
+        if !self.has_data_if {
+            return;
+        }
         let _ = self.cmd(CMD_STOP, &[], 1);
-        let mut buf = [0u8; 0x2000];
-        let timeout = Duration::from_millis(100);
+        let mut buf = [0u8; 0x4000];
+        let timeout = Duration::from_millis(20);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             match self.handle.read_bulk(DATA_IN_EP, &mut buf, timeout) {
@@ -240,8 +294,10 @@ impl Xds110 {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = self.cmd(CMD_STOP, &[], 1);
-        let _ = self.cmd(CMD_CLEANUP, &[], 1);
+        if self.has_data_if {
+            let _ = self.cmd(CMD_STOP, &[], 1);
+            let _ = self.cmd(CMD_CLEANUP, &[], 1);
+        }
         let _ = self.cmd(CMD_DISCONNECT, &[], 1);
     }
 }
@@ -250,6 +306,8 @@ impl Drop for Xds110 {
     fn drop(&mut self) {
         self.shutdown();
         let _ = self.handle.release_interface(CMD_IF);
-        let _ = self.handle.release_interface(DATA_IF);
+        if self.has_data_if {
+            let _ = self.handle.release_interface(DATA_IF);
+        }
     }
 }
