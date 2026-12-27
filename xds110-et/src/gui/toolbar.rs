@@ -2,11 +2,12 @@
 
 use eframe::egui::{self, Color32, RichText};
 
-use super::{EnergyTraceApp, GuiSource, TOAST_DURATION};
+use super::{EnergyTraceApp, FILTER_WINDOWS, GuiSource, TOAST_DURATION};
 use crate::data_series::{Unit, WindowStats};
 
 const GREEN: Color32 = Color32::from_rgb(0, 200, 50);
 const ORANGE: Color32 = Color32::from_rgb(255, 170, 70);
+const CYAN: Color32 = Color32::from_rgb(80, 195, 255);
 
 /// A button whose label shows ON/OFF state; returns true when clicked.
 fn toggle_button(ui: &mut egui::Ui, label: &str, on: bool, on_color: Color32) -> bool {
@@ -45,6 +46,37 @@ impl EnergyTraceApp {
                 Color32::from_rgb(220, 80, 80),
             ) {
                 self.show_min_max = !self.show_min_max;
+            }
+            ui.separator();
+
+            if toggle_button(ui, "Filter", self.filter_enabled, CYAN) {
+                self.filter_enabled = !self.filter_enabled;
+            }
+            if self.filter_enabled {
+                if ui
+                    .small_button("-")
+                    .on_hover_text("Decrease smoothing window")
+                    .clicked()
+                {
+                    self.filter_window_idx = self.filter_window_idx.saturating_sub(1);
+                }
+                ui.label(
+                    RichText::new(format!("{} pts", self.filter_window()))
+                        .color(CYAN)
+                        .small(),
+                )
+                .on_hover_text(
+                    "Zero-phase centered moving average window (shortcut: f).\n\
+                     Turn Filter OFF to inspect every discrete sample and evaluate spikes.",
+                );
+                if ui
+                    .small_button("+")
+                    .on_hover_text("Increase smoothing window")
+                    .clicked()
+                {
+                    self.filter_window_idx =
+                        (self.filter_window_idx + 1).min(FILTER_WINDOWS.len() - 1);
+                }
             }
             ui.separator();
 
@@ -138,13 +170,16 @@ impl EnergyTraceApp {
         ui: &mut egui::Ui,
         lo: f64,
         hi: f64,
+        visible_count: usize,
         stats: &WindowStats,
         unit: Unit,
     ) {
         let k = unit.factor();
         let name = unit.name();
         ui.horizontal(|ui| {
-            ui.label(format!("Window: {lo:.1} .. {hi:.1} s |"));
+            ui.label(format!(
+                "Window: {lo:.4} .. {hi:.4} s ({visible_count} pts) |"
+            ));
             ui.label(
                 RichText::new(format!("avg: {:.4} {name}", stats.avg_na * k))
                     .color(Color32::from_rgb(80, 220, 110))
@@ -160,6 +195,10 @@ impl EnergyTraceApp {
                     RichText::new(format!("max: {:.4} {name}", stats.max_na * k))
                         .color(Color32::from_rgb(255, 100, 100)),
                 );
+            }
+            if !self.filter_enabled && visible_count <= super::top_plot::DISCRETE_MARKER_MAX {
+                ui.label("|");
+                ui.label(RichText::new("Discrete samples").color(CYAN).small());
             }
         });
     }

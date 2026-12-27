@@ -1,13 +1,16 @@
-//! Detailed (top) plot with wheel zoom, drag panning, and automatic bucket downsampling.
+//! Detailed (top) plot with wheel zoom, drag panning, optional smoothing filter,
+//! and spike-preserving discrete sample inspection.
 
 use std::borrow::Cow;
 
 use eframe::egui::{self, Color32};
-use egui_plot::{Corner, FilledArea, Legend, Line, Plot, PlotPoints};
+use egui_plot::{Corner, FilledArea, Legend, Line, Plot, PlotPoints, Points};
 
 use super::view::{self, MIN_SPAN_S};
 use super::{EnergyTraceApp, FrameView, PLOT_BACKGROUND};
-use crate::data_series::{downsample_buckets, visible_slice_padded};
+use crate::data_series::{
+    downsample_buckets, downsample_min_max_avg, smooth_visible_avg, visible_slice_padded,
+};
 
 const AVG_COLOR: Color32 = Color32::from_rgb(80, 220, 110);
 const MIN_COLOR: Color32 = Color32::from_rgb(90, 170, 240);
@@ -16,6 +19,8 @@ const MAX_COLOR: Color32 = Color32::from_rgb(255, 100, 100);
 const MIN_Y_SPAN_NA: f64 = 1.0;
 /// Height reserved below the detail plot for the overview section.
 const OVERVIEW_RESERVED_H: f32 = 135.0;
+/// Overlay individual sample markers when zoomed in to this many visible points (Filter OFF).
+pub(super) const DISCRETE_MARKER_MAX: usize = 400;
 
 /// View changes requested by the user during one frame.
 #[derive(Default)]
@@ -50,6 +55,8 @@ impl EnergyTraceApp {
         let mut edit = UserEdit::default();
         let points = &self.points;
         let show_min_max = self.show_min_max;
+        let filter_enabled = self.filter_enabled;
+        let filter_window = self.filter_window();
 
         ui.scope(|ui| {
             ui.visuals_mut().extreme_bg_color = PLOT_BACKGROUND;
@@ -85,24 +92,21 @@ impl EnergyTraceApp {
                     }
                 }
 
-                // Only the visible portion (plus neighbours) needs to be rendered;
-                // bucket-downsample large spans to ~2x plot width to stay at 60 fps.
                 let visible = visible_slice_padded(points, x_range[0], x_range[1]);
-                let drawn = if visible.len() > max_buckets {
-                    Cow::Owned(downsample_buckets(visible, max_buckets))
-                } else {
-                    Cow::Borrowed(visible)
-                };
-
-                let avg_pts: PlotPoints = drawn.iter().map(|p| [p.time_s, p.avg_na * k]).collect();
-                plot_ui.line(Line::new("avg", avg_pts).color(AVG_COLOR).width(1.5));
 
                 if show_min_max {
+                    // Always draw the true unsmoothed min/max envelope behind the avg trace
+                    // so narrow spikes remain visible even when Filter is ON.
+                    let drawn = if visible.len() > max_buckets {
+                        Cow::Owned(downsample_buckets(visible, max_buckets))
+                    } else {
+                        Cow::Borrowed(visible)
+                    };
+
                     let xs: Vec<f64> = drawn.iter().map(|p| p.time_s).collect();
                     let ys_min: Vec<f64> = drawn.iter().map(|p| p.min_na * k).collect();
                     let ys_max: Vec<f64> = drawn.iter().map(|p| p.max_na * k).collect();
 
-                    // Shaded envelope between the min and max traces
                     plot_ui.add(
                         FilledArea::new("min..max", &xs, &ys_min, &ys_max)
                             .fill_color(Color32::from_rgba_unmultiplied(90, 170, 240, 35)),
@@ -114,6 +118,44 @@ impl EnergyTraceApp {
                     };
                     plot_ui.line(trace("min", &ys_min, MIN_COLOR));
                     plot_ui.line(trace("max", &ys_max, MAX_COLOR));
+                }
+
+                if filter_enabled {
+                    let smoothed = smooth_visible_avg(
+                        points,
+                        x_range[0],
+                        x_range[1],
+                        filter_window,
+                        max_buckets,
+                    );
+                    let avg_pts: PlotPoints =
+                        smoothed.into_iter().map(|[t, y]| [t, y * k]).collect();
+                    plot_ui.line(
+                        Line::new("avg (filtered)", avg_pts)
+                            .color(AVG_COLOR)
+                            .width(1.8),
+                    );
+                } else if visible.len() > max_buckets {
+                    // Unfiltered wide view: min/max decimation preserves every narrow spike
+                    let decimated = downsample_min_max_avg(visible, max_buckets);
+                    let avg_pts: PlotPoints =
+                        decimated.into_iter().map(|[t, y]| [t, y * k]).collect();
+                    plot_ui.line(Line::new("avg", avg_pts).color(AVG_COLOR).width(1.5));
+                } else {
+                    // Unfiltered zoomed view: render every discrete sample verbatim
+                    let avg_pts: PlotPoints =
+                        visible.iter().map(|p| [p.time_s, p.avg_na * k]).collect();
+                    plot_ui.line(Line::new("avg", avg_pts).color(AVG_COLOR).width(1.5));
+
+                    if visible.len() <= DISCRETE_MARKER_MAX {
+                        let marker_pts: PlotPoints =
+                            visible.iter().map(|p| [p.time_s, p.avg_na * k]).collect();
+                        plot_ui.points(
+                            Points::new("samples", marker_pts)
+                                .color(AVG_COLOR)
+                                .radius(2.2),
+                        );
+                    }
                 }
             });
         });

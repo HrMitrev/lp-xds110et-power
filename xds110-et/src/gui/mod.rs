@@ -16,11 +16,15 @@ use eframe::egui::{self, Color32, RichText};
 use crate::capture::ProbeControlCommand;
 use crate::cleanup::restart_mcu_direct;
 use crate::data_series::{
-    PlotPoint, Unit, avg_extent, compute_window_stats, peak_magnitude, visible_slice,
+    PlotPoint, Unit, avg_extent, compute_window_stats, peak_magnitude, smooth_visible_avg,
+    visible_slice,
 };
 
 const PLOT_BACKGROUND: Color32 = Color32::from_rgb(20, 20, 20);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+/// Available moving-average filter window sizes (in points; odd for exact zero-phase symmetry).
+pub(super) const FILTER_WINDOWS: &[usize] = &[5, 11, 25, 51, 101, 251, 501, 1001];
+const DEFAULT_FILTER_WINDOW_IDX: usize = 2; // 25 points
 
 enum GuiSource {
     Live {
@@ -62,6 +66,8 @@ pub struct EnergyTraceApp {
     // Display controls
     live_mode: bool,
     show_min_max: bool,
+    filter_enabled: bool,
+    filter_window_idx: usize,
     status_toast: Option<(String, Instant)>,
     /// Set when the background capture thread ended with an error
     capture_error: Option<String>,
@@ -109,6 +115,8 @@ impl EnergyTraceApp {
             overview_cache: Vec::new(),
             live_mode: live,
             show_min_max: false,
+            filter_enabled: false,
+            filter_window_idx: DEFAULT_FILTER_WINDOW_IDX,
             status_toast: None,
             capture_error: None,
             top_x_range: None,
@@ -140,6 +148,10 @@ impl EnergyTraceApp {
 
     pub fn new_file(filename: String, points: Vec<PlotPoint>) -> Self {
         Self::new(GuiSource::File { filename }, points, false)
+    }
+
+    pub(super) fn filter_window(&self) -> usize {
+        FILTER_WINDOWS[self.filter_window_idx]
     }
 
     fn is_live_stream_running(&self) -> bool {
@@ -235,6 +247,15 @@ impl EnergyTraceApp {
     fn auto_y_range(&self, lo: f64, hi: f64, min_na: f64, max_na: f64) -> [f64; 2] {
         let (y_lo, y_hi) = if self.show_min_max {
             (min_na, max_na)
+        } else if self.filter_enabled {
+            let sm = smooth_visible_avg(&self.points, lo, hi, self.filter_window(), 2000);
+            sm.iter()
+                .map(|p| p[1])
+                .fold(None, |acc: Option<(f64, f64)>, v| match acc {
+                    None => Some((v, v)),
+                    Some((a, b)) => Some((a.min(v), b.max(v))),
+                })
+                .unwrap_or((min_na, max_na))
         } else {
             avg_extent(visible_slice(&self.points, lo, hi)).unwrap_or((min_na, max_na))
         };
@@ -266,14 +287,15 @@ impl eframe::App for EnergyTraceApp {
 
         self.drain_live_data();
 
-        // Plain-key shortcuts ('r' resets view, 'c' clears graph); ignore when modifiers
-        // (e.g. Ctrl+C / Ctrl+R) are held or a text widget owns keyboard focus.
+        // Plain-key shortcuts ('r' resets view, 'c' clears graph, 'f' toggles filter);
+        // ignore when modifiers (e.g. Ctrl+C / Ctrl+R) are held or a text widget owns focus.
         if !ui.ctx().egui_wants_keyboard_input() {
-            let (reset_key, clear_key) = ui.input(|i| {
+            let (reset_key, clear_key, filter_key) = ui.input(|i| {
                 let no_mods = i.modifiers.is_none();
                 (
                     no_mods && i.key_pressed(egui::Key::R),
                     no_mods && i.key_pressed(egui::Key::C),
+                    no_mods && i.key_pressed(egui::Key::F),
                 )
             });
             if reset_key {
@@ -281,6 +303,9 @@ impl eframe::App for EnergyTraceApp {
             }
             if clear_key {
                 self.clear_plot();
+            }
+            if filter_key {
+                self.filter_enabled = !self.filter_enabled;
             }
         }
 
@@ -317,7 +342,8 @@ impl eframe::App for EnergyTraceApp {
         };
 
         if let Some(s) = stats {
-            self.show_window_stats(ui, cur_lo, cur_hi, &s, unit);
+            let visible_count = visible_slice(&self.points, cur_lo, cur_hi).len();
+            self.show_window_stats(ui, cur_lo, cur_hi, visible_count, &s, unit);
             if !self.manual_y_zoom {
                 self.top_y_range = Some(self.auto_y_range(cur_lo, cur_hi, s.min_na, s.max_na));
             }
