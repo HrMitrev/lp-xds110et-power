@@ -28,13 +28,14 @@ pub enum ProbeControlCommand {
     RestartMcu,
 }
 
-/// Statistics across the entire capture session
+/// Statistics across the entire capture session (accumulated in calibrated nA
+/// so multi-reconnect runs never mix different calibration offsets).
 #[derive(Debug)]
 pub struct CaptureStats {
     pub total_samples: u64,
-    pub adc_sum: i64,
-    pub adc_min: i32,
-    pub adc_max: i32,
+    pub cur_sum_na: f64,
+    pub cur_min_na: f64,
+    pub cur_max_na: f64,
     pub frames_lost: u32,
     pub reconnects: u32,
 }
@@ -43,9 +44,9 @@ impl Default for CaptureStats {
     fn default() -> Self {
         Self {
             total_samples: 0,
-            adc_sum: 0,
-            adc_min: i32::MAX,
-            adc_max: i32::MIN,
+            cur_sum_na: 0.0,
+            cur_min_na: f64::INFINITY,
+            cur_max_na: f64::NEG_INFINITY,
             frames_lost: 0,
             reconnects: 0,
         }
@@ -53,15 +54,16 @@ impl Default for CaptureStats {
 }
 
 impl CaptureStats {
-    fn record(&mut self, adc: i32) {
+    fn record(&mut self, adc: i32, offset: f64, slope: f64) {
+        let cur_na = (adc as f64 - offset) * slope;
         self.total_samples += 1;
-        self.adc_sum += adc as i64;
-        self.adc_min = self.adc_min.min(adc);
-        self.adc_max = self.adc_max.max(adc);
+        self.cur_sum_na += cur_na;
+        self.cur_min_na = self.cur_min_na.min(cur_na);
+        self.cur_max_na = self.cur_max_na.max(cur_na);
     }
 
-    fn adc_avg(&self) -> f64 {
-        self.adc_sum as f64 / self.total_samples as f64
+    fn cur_avg_na(&self) -> f64 {
+        self.cur_sum_na / self.total_samples as f64
     }
 }
 
@@ -278,10 +280,8 @@ pub fn run_capture(
         let _ = wr.flush();
     }
 
-    let (rows, offset) = writer
-        .as_ref()
-        .map_or((0, 0.0), |w| (w.rows_written, w.offset));
-    report::print_summary(run_start.elapsed(), &stats, rows, offset, config.slope);
+    let rows = writer.as_ref().map_or(0, |w| w.rows_written);
+    report::print_summary(run_start.elapsed(), &stats, rows);
 
     if gave_up && writer.is_none() {
         return Err("Could not connect to the probe".into());

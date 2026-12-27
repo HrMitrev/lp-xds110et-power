@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use super::decimator::GuiDecimator;
 use super::reader::ReaderThread;
-use super::{CaptureStats, ProbeControlCommand, report};
+use super::{CaptureStats, PROBE_SETUP_FREQ, ProbeControlCommand, report};
 use crate::csv_writer::WindowWriter;
 use crate::data_series::PlotPoint;
 use crate::frame::FrameParser;
@@ -71,23 +71,23 @@ pub fn stream_session<W: Write>(
 ) -> Result<bool, SessionError> {
     let reader = ReaderThread::spawn(probe.clone_handle());
     probe.cmd(CMD_START, &[], 2)?;
-    let stream_start = Instant::now();
 
-    let mut parser = FrameParser::new();
+    let mut parser = FrameParser::with_setup_freq(PROBE_SETUP_FREQ);
     let mut warned_bad_status = false;
-    let mut decimator = GuiDecimator::new(stats.total_samples);
+    // Anchor GUI and timeline sample counters to writer.current_sample() so
+    // reconnect gaps and lost frames keep GUI timestamps strictly monotonic.
+    let mut timeline_samples = writer.current_sample();
+    let mut decimator = GuiDecimator::new(timeline_samples);
     let mut last_status = Instant::now();
-    let mut timeline_samples =
-        stats.total_samples + (stats.frames_lost as u64 * crate::config::SAMPLES_PER_FRAME as u64);
 
     while !env.stop_signal.load(Ordering::Relaxed) {
         handle_control_commands(probe, env.ctrl_rx);
 
-        // Safety watchdog: abort if probe communication stalled far past target duration
-        if let Some(limit) = env.time_limit {
-            if stream_start.elapsed() >= limit + Duration::from_secs(5) {
-                return Ok(true);
-            }
+        // Safety watchdog: abort if total run wall time ran far past target duration
+        if let Some(limit) = env.time_limit
+            && env.run_start.elapsed() >= limit + Duration::from_secs(5)
+        {
+            return Ok(true);
         }
 
         if env.max_samples.is_some_and(|max| timeline_samples >= max) {
@@ -102,6 +102,7 @@ pub fn stream_session<W: Write>(
 
         parser.push_chunk(&chunk);
         let mut reached_limit = false;
+        let mut gui_batch: Vec<PlotPoint> = Vec::new();
         parser.parse_each(|lost, samples| -> Result<(), SessionError> {
             if reached_limit {
                 return Ok(());
@@ -112,6 +113,11 @@ pub fn stream_session<W: Write>(
                 let lost_samples = lost as u64 * crate::config::SAMPLES_PER_FRAME as u64;
                 timeline_samples += lost_samples;
                 writer.add_lost_frames(lost).map_err(SessionError::Log)?;
+                if env.gui_tx.is_some()
+                    && let Some(pt) = decimator.advance_gap(lost_samples, writer.offset, env.slope)
+                {
+                    gui_batch.push(pt);
+                }
             }
 
             // Never take more samples than the requested capture length
@@ -124,19 +130,13 @@ pub fn stream_session<W: Write>(
             };
             let taken = &samples[..take];
 
-            let mut gui_batch = Vec::new();
             for s in taken {
-                stats.record(s.adc);
+                stats.record(s.adc, writer.offset, env.slope);
                 if env.gui_tx.is_some() {
                     gui_batch.extend(decimator.push(s.adc, writer.offset, env.slope));
                 }
             }
             timeline_samples += taken.len() as u64;
-
-            if let (Some(tx), false) = (env.gui_tx, gui_batch.is_empty()) {
-                // A full channel means the GUI is behind; dropping a batch only thins the plot
-                let _ = tx.try_send(gui_batch);
-            }
 
             writer.add_samples(taken).map_err(SessionError::Log)?;
 
@@ -145,6 +145,12 @@ pub fn stream_session<W: Write>(
             }
             Ok(())
         })?;
+
+        if let (Some(tx), false) = (env.gui_tx, gui_batch.is_empty()) {
+            // A full channel means the GUI is behind; dropping a batch only thins the plot
+            let _ = tx.try_send(gui_batch);
+        }
+
         if !warned_bad_status && parser.bad_status_samples() > 0 {
             warned_bad_status = true;
             eprintln!(
@@ -159,13 +165,7 @@ pub fn stream_session<W: Write>(
         if last_status.elapsed() >= STATUS_INTERVAL {
             last_status = Instant::now();
             writer.flush().map_err(SessionError::Log)?;
-            report::print_status(
-                env.run_start.elapsed(),
-                stats,
-                writer.rows_written,
-                writer.offset,
-                env.slope,
-            );
+            report::print_status(env.run_start.elapsed(), stats, writer.rows_written);
         }
     }
 

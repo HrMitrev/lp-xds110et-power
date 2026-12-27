@@ -14,6 +14,7 @@ struct Columns {
     min: usize,
     max: usize,
     avg: usize,
+    max_col: usize,
 }
 
 impl Columns {
@@ -29,31 +30,53 @@ impl Columns {
                 _ => {}
             }
         }
+        let time = time?;
+        let min = min?;
+        let max = max?;
+        let avg = avg?;
+        let max_col = time.max(min).max(max).max(avg).max(samples.unwrap_or(0));
         Some(Self {
-            time: time?,
+            time,
             samples,
-            min: min?,
-            max: max?,
-            avg: avg?,
+            min,
+            max,
+            avg,
+            max_col,
         })
     }
 
+    /// Parse a CSV row without allocating an intermediate `Vec`.
     /// Returns the point and the number of samples the row covers (0 if unknown).
     fn parse_row(&self, line: &str) -> Option<(PlotPoint, u64)> {
-        let parts: Vec<&str> = line
-            .split(',')
-            .map(|s| s.trim().trim_matches('"'))
-            .collect();
-        let field = |idx: usize| parts.get(idx)?.parse::<f64>().ok();
-        let samples = self
-            .samples
-            .and_then(|idx| parts.get(idx)?.parse::<u64>().ok())
-            .unwrap_or(0);
+        let mut time_s = None;
+        let mut min_na = None;
+        let mut max_na = None;
+        let mut avg_na = None;
+        let mut samples = 0u64;
+
+        for (idx, raw) in line.split(',').enumerate() {
+            if idx > self.max_col {
+                break;
+            }
+            let val = raw.trim().trim_matches('"');
+            if idx == self.time {
+                time_s = val.parse::<f64>().ok();
+            } else if idx == self.min {
+                min_na = val.parse::<f64>().ok();
+            } else if idx == self.max {
+                max_na = val.parse::<f64>().ok();
+            } else if idx == self.avg {
+                avg_na = val.parse::<f64>().ok();
+            } else if self.samples == Some(idx) {
+                samples = val.parse::<u64>().unwrap_or(0);
+            }
+        }
+
         let point = PlotPoint {
-            time_s: field(self.time)?,
-            avg_na: field(self.avg)?,
-            min_na: field(self.min)?,
-            max_na: field(self.max)?,
+            time_s: time_s?,
+            avg_na: avg_na?,
+            min_na: min_na?,
+            max_na: max_na?,
         };
         Some((point, samples))
     }
@@ -62,14 +85,18 @@ impl Columns {
 /// Load PlotPoints from an existing EnergyTrace CSV log file.
 /// Comment lines (`#`) and malformed rows are skipped.
 pub fn load_csv_file(path: &Path) -> Result<Vec<PlotPoint>, Box<dyn std::error::Error>> {
-    let reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
     let mut points: Vec<PlotPoint> = Vec::new();
     let mut columns: Option<Columns> = None;
+    let mut line = String::with_capacity(256);
     // End time of the previous row, used to spread rows that share a rounded timestamp
     let mut prev_end = f64::NEG_INFINITY;
 
-    for line in reader.lines() {
-        let line = line?;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;

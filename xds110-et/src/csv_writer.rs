@@ -1,6 +1,7 @@
 //! Decoupled CSV logging and decimated window accumulation.
 
 use chrono::Utc;
+use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -35,6 +36,8 @@ pub struct WindowWriter<W: Write> {
     status_or: u8,
     // Formatted UTC second, so very high row rates don't format a timestamp per row
     utc_cache: (i64, String),
+    // Reusable scratch buffer for raw mode (avoids allocating per frame)
+    raw_buf: String,
 }
 
 impl<W: Write> WindowWriter<W> {
@@ -53,7 +56,15 @@ impl<W: Write> WindowWriter<W> {
             adc_max: i32::MIN,
             status_or: 0,
             utc_cache: (i64::MIN, String::new()),
+            raw_buf: String::new(),
         }
+    }
+
+    /// Global timeline sample index (includes flushed samples, pending samples,
+    /// lost frames, and reconnect gaps).
+    #[inline]
+    pub fn current_sample(&self) -> u64 {
+        self.start_sample + self.n
     }
 
     /// Add lost frames count to current window and advance the time axis.
@@ -147,8 +158,14 @@ impl<W: Write> WindowWriter<W> {
 
     /// Optimized path for raw sample logging (1 sample per row, window_size == 1)
     fn add_samples_raw(&mut self, samples: &[Sample]) -> std::io::Result<()> {
-        use std::fmt::Write as FmtWrite;
-        let mut batch_buf = String::with_capacity(32 * 1024);
+        self.raw_buf.clear();
+        let needed = samples.len() * 112;
+        if self.raw_buf.capacity() < needed {
+            self.raw_buf.reserve(needed - self.raw_buf.capacity());
+        }
+
+        const RATE: u64 = SAMPLE_RATE_HZ as u64;
+        const HALF_RATE: u64 = RATE / 2;
 
         for sample in samples {
             if (self.rows_written & 0x1FF) == 0 || self.utc_cache.0 == i64::MIN {
@@ -158,16 +175,22 @@ impl<W: Write> WindowWriter<W> {
                 }
             }
 
-            let time_whole = self.start_sample / (SAMPLE_RATE_HZ as u64);
-            let time_frac = ((self.start_sample % (SAMPLE_RATE_HZ as u64)) * 10_000_000)
-                / (SAMPLE_RATE_HZ as u64);
-            let cur_val = ((sample.adc as f64 - self.offset) * self.slope * 10.0).round() as i64;
-            let cur_whole = cur_val / 10;
-            let cur_frac = (cur_val % 10).abs();
+            let mut time_whole = self.start_sample / RATE;
+            let mut time_frac = ((self.start_sample % RATE) * 10_000_000 + HALF_RATE) / RATE;
+            if time_frac >= 10_000_000 {
+                time_whole += 1;
+                time_frac = 0;
+            }
 
-            let _ = write!(
-                batch_buf,
-                "{},\"{time_whole}.{time_frac:07}\",{},1,{},{},{},{}.00,{cur_whole}.{cur_frac},{cur_whole}.{cur_frac},{cur_whole}.{cur_frac},{:02x}\n",
+            let cur_tenths = ((sample.adc as f64 - self.offset) * self.slope * 10.0).round() as i64;
+            let sign = if cur_tenths < 0 { "-" } else { "" };
+            let cur_abs = cur_tenths.unsigned_abs();
+            let cur_whole = cur_abs / 10;
+            let cur_frac = cur_abs % 10;
+
+            let _ = writeln!(
+                self.raw_buf,
+                "{},\"{time_whole}.{time_frac:07}\",{},1,{},{},{},{}.00,{sign}{cur_whole}.{cur_frac},{sign}{cur_whole}.{cur_frac},{sign}{cur_whole}.{cur_frac},{:02x}",
                 self.rows_written,
                 self.utc_cache.1,
                 self.lost_in_window,
@@ -182,7 +205,7 @@ impl<W: Write> WindowWriter<W> {
             self.lost_in_window = 0;
         }
 
-        self.writer.write_all(batch_buf.as_bytes())?;
+        self.writer.write_all(self.raw_buf.as_bytes())?;
         Ok(())
     }
 
@@ -289,13 +312,47 @@ mod tests {
         }];
         wr.add_samples(&s).unwrap(); // sample at t=0
         wr.add_lost_frames(2).unwrap(); // 2 frames lost = 512 samples
-        wr.add_samples(&s).unwrap(); // sample at t = (1 + 512) / 256000
+        wr.add_samples(&s).unwrap(); // sample at t = (1 + 512) / 256000 = 0.00200390625
         wr.flush().unwrap();
+        assert_eq!(wr.current_sample(), 514);
         let text = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"0.0000000\""));
         assert!(lines[1].contains("\"0.0020039\""));
+    }
+
+    #[test]
+    fn test_raw_mode_preserves_negative_sub_nanoamp_sign() {
+        let mut output = Vec::new();
+        // slope = 0.5 nA/LSB, offset = 0.0 -> adc = -1 gives -0.5 nA, adc = -3 gives -1.5 nA
+        let mut wr = WindowWriter::new(&mut output, 1, 0.0, 0.5);
+        let samples = [
+            Sample { adc: -1, status: 0 },
+            Sample { adc: 0, status: 0 },
+            Sample { adc: -3, status: 0 },
+        ];
+        wr.add_samples(&samples).unwrap();
+        wr.flush().unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].contains(",-1,-1,-1.00,-0.5,-0.5,-0.5,00"),
+            "got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(",0,0,0.00,0.0,0.0,0.0,00"),
+            "got: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains(",-3,-3,-3.00,-1.5,-1.5,-1.5,00"),
+            "got: {}",
+            lines[2]
+        );
     }
 
     #[test]
@@ -320,6 +377,7 @@ mod tests {
         ];
         wr.add_samples(&s1).unwrap();
         assert_eq!(wr.rows_written, 0); // Not reached 4 yet
+        assert_eq!(wr.current_sample(), 3);
 
         let s2 = [
             Sample {
@@ -333,6 +391,7 @@ mod tests {
         ];
         wr.add_samples(&s2).unwrap();
         assert_eq!(wr.rows_written, 1);
+        assert_eq!(wr.current_sample(), 5);
 
         wr.flush_window().unwrap(); // Flush partial row 1
         assert_eq!(wr.rows_written, 2);

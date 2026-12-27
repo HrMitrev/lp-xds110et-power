@@ -89,6 +89,9 @@ pub fn capture_headless(
     if !(time.is_finite() && time >= 0.0) {
         return Err("--time must be a non-negative number".into());
     }
+    if !(slope.is_finite() && slope > 0.0) {
+        return Err("--slope must be a positive finite number".into());
+    }
     if !(retry_delay.is_finite() && retry_delay >= 0.0) {
         return Err("--retry-delay must be a non-negative number".into());
     }
