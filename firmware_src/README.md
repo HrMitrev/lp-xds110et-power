@@ -43,7 +43,7 @@ firmware_src/
 ├── Makefile                        # Build, format, clangd-check, DFU flash, HIL & SWD test targets
 ├── msp432e401y.ld                  # Linker script (flash offset 0x4000, 256 KiB SRAM)
 ├── scripts/
-│   ├── fetch_bmp.py                # Automated Black Magic Debug (pr/cc23xx branch) downloader
+│   ├── fetch_bmp.py                # Automated upstream Black Magic Debug (main branch) downloader
 │   ├── fetch_toolchain.py          # Optional standalone GCC 16 arm-none-eabi fetcher
 │   └── gen_compile_commands.py     # Generates compile_commands.json for clangd
 ├── third_party/
@@ -67,7 +67,9 @@ firmware_src/
 │   │   ├── bmp_mode.h / .c         # Runtime Normal/BMP mode manager & cooperative GDB poll bridge
 │   │   ├── platform.h              # BMP platform configuration & LED/background-poll macros
 │   │   ├── bmp_platform.c          # BMP platform HAL, CDC1 GDB RSP, CDC0 RTT & guarded _sbrk
-│   │   └── bmp_tap.c               # Bit-masked GPIO SWD & 4-wire JTAG TAP drivers for BMP
+│   │   ├── bmp_tap.c               # Bit-masked GPIO SWD & 4-wire JTAG TAP drivers for BMP
+│   │   ├── bmp_cc23xx_hooks.c      # Linker --wrap hooks wiring CC23xx into upstream BMP
+│   │   └── cc23xx.c / ti_cc_common.{h,c} # Local TI CC23xx SACI target driver for BMP
 │   └── dap/
 │       ├── swd.h / .c              # High-speed bit-masked GPIO SWD engine (PA2/PA3/PA6 + PC5 TMS_DIR)
 │       ├── cmsis_dap.h / .c        # CMSIS-DAP v2.0.0 WinUSB Bulk + Atomic Commands (0x7E/0x7F)
@@ -84,7 +86,7 @@ firmware_src/
 ## Build, Flash & Test Commands
 
 ```bash
-# Build firmware (initializes libopencm3 submodule and auto-fetches Black Magic Debug pr/cc23xx; boots in Normal mode by default, auto-switching to BMP on GDB packet)
+# Build firmware (initializes libopencm3 submodule and auto-fetches upstream Black Magic Debug main; boots in Normal mode by default, auto-switching to BMP on GDB packet)
 make -C firmware_src
 # Optional: boot directly in BMP mode or build without BMP
 make -C firmware_src BMP_DEFAULT_MODE=1

@@ -126,7 +126,9 @@ BMP_CFLAGS    = $(MCU_FLAGS) $(DEFINES) $(BMP_DEFINES) $(BMP_INCLUDES) $(INCLUDE
                 -ffunction-sections -fdata-sections \
                 -MMD -MP \
                 -std=gnu11
-BMP_BRIDGE_SRCS = src/bmp/bmp_mode.c src/bmp/bmp_platform.c src/bmp/bmp_tap.c
+BMP_BRIDGE_SRCS = src/bmp/bmp_mode.c src/bmp/bmp_platform.c src/bmp/bmp_tap.c \
+                  src/bmp/bmp_cc23xx_hooks.c \
+                  src/bmp/ti_cc_common.c src/bmp/cc23xx.c
 BMP_CORE_SRCS = $(BMP_DIR)/command.c $(BMP_DIR)/crc32.c $(BMP_DIR)/exception.c \
                 $(BMP_DIR)/gdb_main.c $(BMP_DIR)/gdb_packet.c $(BMP_DIR)/hex_utils.c \
                 $(BMP_DIR)/maths_utils.c $(BMP_DIR)/morse.c $(BMP_DIR)/remote.c \
@@ -147,7 +149,6 @@ BMP_TARGET_SRCS = $(BMP_DIR)/target/adi.c $(BMP_DIR)/target/adiv5.c \
                   $(BMP_DIR)/target/stm32mp15.c $(BMP_DIR)/target/stm32wb0.c \
                   $(BMP_DIR)/target/nrf51.c $(BMP_DIR)/target/nrf54l.c $(BMP_DIR)/target/nrf91.c \
                   $(BMP_DIR)/target/msp432e4.c $(BMP_DIR)/target/msp432p4.c \
-                  $(BMP_DIR)/target/ti_cc_common.c $(BMP_DIR)/target/cc23xx.c \
                   $(BMP_DIR)/target/mspm0.c $(BMP_DIR)/target/icepick.c \
                   $(BMP_DIR)/target/lpc_common.c $(BMP_DIR)/target/lpc11xx.c \
                   $(BMP_DIR)/target/lpc15xx.c $(BMP_DIR)/target/lpc17xx.c \
@@ -160,6 +161,18 @@ BMP_TARGET_SRCS = $(BMP_DIR)/target/adi.c $(BMP_DIR)/target/adiv5.c \
                   $(BMP_DIR)/target/renesas_ra.c $(BMP_DIR)/target/puya.c
 BMP_SRCS      = $(BMP_BRIDGE_SRCS) $(BMP_CORE_SRCS) $(BMP_TARGET_SRCS)
 BMP_OBJS      = $(patsubst %.c,$(BUILD_DIR)/%.o,$(BMP_SRCS))
+# GNU ld --wrap requires non-LTO relocations on wrapped callers, callees, and wrappers
+BMP_WRAP_SRCS = src/bmp/bmp_cc23xx_hooks.c \
+                $(BMP_DIR)/target/adi.c $(BMP_DIR)/target/adiv5.c \
+                $(BMP_DIR)/target/adiv5_jtag.c $(BMP_DIR)/target/adiv5_swd.c \
+                $(BMP_DIR)/target/adiv6.c $(BMP_DIR)/target/cortexm.c \
+                $(BMP_DIR)/target/lpc55xx.c $(BMP_DIR)/target/mspm0.c
+BMP_WRAP_OBJS = $(patsubst %.c,$(BUILD_DIR)/%.o,$(BMP_WRAP_SRCS))
+$(BMP_WRAP_OBJS): BMP_CFLAGS += -fno-lto
+LDFLAGS      += -Wl,--wrap=adiv5_dp_init \
+                -Wl,--wrap=adi_configure_ap \
+                -Wl,--wrap=lpc55_dmap_probe \
+                -Wl,--wrap=mspm0_probe
 else
 APP_SRCS     += src/bmp/bmp_mode.c
 BMP_SRCS      =
@@ -211,7 +224,7 @@ $(LOCM3_NVIC_H) $(LOCM3_VEC_NVIC): $(LOCM3_IRQ_JSON) | $(LOCM3_STAMP)
 	$(Q)(cd $(LOCM3_DIR) && $(PYTHON) ./scripts/irq2nvic_h ./include/libopencm3/msp432/e4/irq.json)
 
 $(BMP_STAMP):
-	$(ECHO) "Black Magic Debug sources not found. Fetching pr/cc23xx branch..."
+	$(ECHO) "Black Magic Debug sources not found. Fetching main branch..."
 	$(Q)$(PYTHON) scripts/fetch_bmp.py
 
 $(BMP_VERSION_H): $(BMP_STAMP) $(BUILD_CFG_STAMP)

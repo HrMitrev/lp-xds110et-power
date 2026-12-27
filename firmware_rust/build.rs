@@ -113,7 +113,6 @@ fn build_blackmagic(out_dir: &Path) {
         "target/spi.c",
         "target/target.c",
         "target/target_flash.c",
-        "target/target_probe.c",
         "target/stm32_common.c",
         "target/stm32f1.c",
         "target/stm32f4.c",
@@ -129,8 +128,6 @@ fn build_blackmagic(out_dir: &Path) {
         "target/nrf91.c",
         "target/msp432e4.c",
         "target/msp432p4.c",
-        "target/ti_cc_common.c",
-        "target/cc23xx.c",
         "target/mspm0.c",
         "target/icepick.c",
         "target/lpc_common.c",
@@ -151,10 +148,21 @@ fn build_blackmagic(out_dir: &Path) {
         "target/s32k3xx.c",
         "target/renesas_ra.c",
         "target/puya.c",
+        "target/target_probe.c",
+    ];
+
+    let local_bmp_srcs = [
+        "../firmware_src/src/bmp/bmp_cc23xx_hooks.c",
+        "../firmware_src/src/bmp/ti_cc_common.c",
+        "../firmware_src/src/bmp/cc23xx.c",
     ];
 
     println!("cargo:rerun-if-changed=src/bmp/c_shim/bmp_shim.c");
     println!("cargo:rerun-if-changed=src/bmp/c_shim/platform.h");
+    println!("cargo:rerun-if-changed=../firmware_src/src/bmp/ti_cc_common.h");
+    for src in &local_bmp_srcs {
+        println!("cargo:rerun-if-changed={src}");
+    }
 
     let gcc = env::var("ARM_GCC").unwrap_or_else(|_| "arm-none-eabi-gcc".to_string());
 
@@ -198,8 +206,21 @@ fn build_blackmagic(out_dir: &Path) {
     for src in core_srcs.iter().chain(target_srcs.iter()) {
         build.file(bmp_src.join(src));
     }
+    for src in &local_bmp_srcs {
+        build.file(src);
+    }
 
     build.compile("blackmagic");
+
+    // Wire local TI CC23xx hooks into unmodified upstream adiv5.c and cortexm.c via linker --wrap.
+    for sym in [
+        "adiv5_dp_init",
+        "adi_configure_ap",
+        "lpc55_dmap_probe",
+        "mspm0_probe",
+    ] {
+        println!("cargo:rustc-link-arg=--wrap={sym}");
+    }
 
     // Link newlib-nano (`libc_nano.a`) and `libgcc.a` for the compiled BMP C core.
     let libc_nano = query_gcc_file(
