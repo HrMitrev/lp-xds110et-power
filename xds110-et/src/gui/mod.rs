@@ -22,6 +22,8 @@ use crate::data_series::{
 
 const PLOT_BACKGROUND: Color32 = Color32::from_rgb(20, 20, 20);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+/// Minimum interval between live auto-Y shrink/recenter adjustments (prevents vertical jiggle).
+const AUTO_Y_COOLDOWN: Duration = Duration::from_millis(800);
 /// Available moving-average filter window sizes (in points; odd for exact zero-phase symmetry).
 pub(super) const FILTER_WINDOWS: &[usize] = &[5, 11, 25, 51, 101, 251, 501, 1001];
 const DEFAULT_FILTER_WINDOW_IDX: usize = 2; // 25 points
@@ -75,6 +77,7 @@ pub struct EnergyTraceApp {
     // Current view boundaries on the detailed top plot [lo, hi]
     top_x_range: Option<[f64; 2]>,
     top_y_range: Option<[f64; 2]>,
+    last_auto_y_update: Instant,
     was_at_end: bool,
     follow_full_span: bool,
     reset_view_requested: bool,
@@ -121,6 +124,7 @@ impl EnergyTraceApp {
             capture_error: None,
             top_x_range: None,
             top_y_range: None,
+            last_auto_y_update: Instant::now(),
             was_at_end: live,
             follow_full_span: live,
             reset_view_requested: true,
@@ -243,9 +247,16 @@ impl EnergyTraceApp {
         });
     }
 
-    /// Compute the Y range (nA) that fits the points in the visible window.
-    fn auto_y_range(&self, lo: f64, hi: f64, min_na: f64, max_na: f64) -> [f64; 2] {
-        let (y_lo, y_hi) = if self.show_min_max {
+    /// Request an immediate one-shot auto-Y resnap (e.g. after toggling Filter or Min/Max).
+    pub(super) fn request_auto_y_resnap(&mut self) {
+        if !self.manual_y_zoom {
+            self.top_y_range = None;
+        }
+    }
+
+    /// Compute the data Y extent (nA) for the visible window in the current display mode.
+    fn visible_y_extent(&self, lo: f64, hi: f64, min_na: f64, max_na: f64) -> (f64, f64) {
+        if self.show_min_max {
             (min_na, max_na)
         } else if self.filter_enabled {
             let sm = smooth_visible_avg(&self.points, lo, hi, self.filter_window(), 2000);
@@ -258,10 +269,23 @@ impl EnergyTraceApp {
                 .unwrap_or((min_na, max_na))
         } else {
             avg_extent(visible_slice(&self.points, lo, hi)).unwrap_or((min_na, max_na))
+        }
+    }
+
+    /// Update `top_y_range` automatically, applying deadband hysteresis + cooldown during live streaming.
+    fn update_auto_y_range(&mut self, lo: f64, hi: f64, min_na: f64, max_na: f64) {
+        let (y_lo, y_hi) = self.visible_y_extent(lo, hi, min_na, max_na);
+        let current = if self.is_live_stream_running() {
+            self.top_y_range
+        } else {
+            None
         };
-        let span = (y_hi - y_lo).abs();
-        let margin = if span > 1.0 { span * 0.08 } else { 500.0 };
-        [y_lo - margin, y_hi + margin]
+        let cooldown_elapsed = self.last_auto_y_update.elapsed() >= AUTO_Y_COOLDOWN;
+        let (next, changed) = view::stabilize_y_range(current, y_lo, y_hi, cooldown_elapsed);
+        self.top_y_range = Some(next);
+        if changed {
+            self.last_auto_y_update = Instant::now();
+        }
     }
 
     fn show_waiting_screen(&self, ui: &mut egui::Ui) {
@@ -306,6 +330,7 @@ impl eframe::App for EnergyTraceApp {
             }
             if filter_key {
                 self.filter_enabled = !self.filter_enabled;
+                self.request_auto_y_resnap();
             }
         }
 
@@ -345,7 +370,7 @@ impl eframe::App for EnergyTraceApp {
             let visible_count = visible_slice(&self.points, cur_lo, cur_hi).len();
             self.show_window_stats(ui, cur_lo, cur_hi, visible_count, &s, unit);
             if !self.manual_y_zoom {
-                self.top_y_range = Some(self.auto_y_range(cur_lo, cur_hi, s.min_na, s.max_na));
+                self.update_auto_y_range(cur_lo, cur_hi, s.min_na, s.max_na);
             }
         }
 

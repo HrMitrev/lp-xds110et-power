@@ -65,6 +65,62 @@ pub fn is_at_end(hi: f64, full_hi: f64) -> bool {
     hi >= full_hi - END_TOLERANCE_S
 }
 
+/// Stabilize auto-Y bounds during live streaming to prevent high-frequency vertical jiggle.
+///
+/// Returns `(new_range_na, changed)`:
+/// - When `current` is `None`, snaps immediately to `[data_lo, data_hi]` with 15% headroom.
+/// - Expands immediately if the signal approaches within 3% of the current bounds (never clips).
+/// - Shrinks or recenters only once `cooldown_elapsed` is true AND the signal has shrunk
+///   below 50% of the current span or drifted more than 20% off-center.
+pub fn stabilize_y_range(
+    current: Option<[f64; 2]>,
+    data_lo: f64,
+    data_hi: f64,
+    cooldown_elapsed: bool,
+) -> ([f64; 2], bool) {
+    let data_span = (data_hi - data_lo).abs();
+    let margin = if data_span > 1.0 {
+        data_span * 0.15
+    } else {
+        500.0
+    };
+    let fitted = [data_lo - margin, data_hi + margin];
+
+    let Some([cur_lo, cur_hi]) = current else {
+        return (fitted, true);
+    };
+
+    let cur_span = (cur_hi - cur_lo).max(1.0);
+    let edge_pad = cur_span * 0.03;
+
+    // Signal approaching or exceeding current bounds: expand immediately so nothing clips.
+    if data_lo < cur_lo + edge_pad || data_hi > cur_hi - edge_pad {
+        let disjoint = data_lo > cur_hi || data_hi < cur_lo;
+        let next = if disjoint {
+            fitted
+        } else {
+            [cur_lo.min(fitted[0]), cur_hi.max(fitted[1])]
+        };
+        return (next, true);
+    }
+
+    if !cooldown_elapsed {
+        return ([cur_lo, cur_hi], false);
+    }
+
+    let target_span = (fitted[1] - fitted[0]).max(1.0);
+    let cur_mid = 0.5 * (cur_lo + cur_hi);
+    let target_mid = 0.5 * (fitted[0] + fitted[1]);
+    let too_wide = target_span < cur_span * 0.50;
+    let off_center = (target_mid - cur_mid).abs() > cur_span * 0.20;
+
+    if too_wide || off_center {
+        (fitted, true)
+    } else {
+        ([cur_lo, cur_hi], false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +162,28 @@ mod tests {
         assert_eq!(wheel_zoom(false, 1.0, 5.0), (1.15, 1.0));
         assert_eq!(wheel_zoom(true, 1.0, -5.0), (1.0, 1.0 / 1.15));
         assert_eq!(wheel_zoom(false, 1.0, 0.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn test_stabilize_y_range_holds_steady_on_small_jiggle() {
+        let (r0, changed0) = stabilize_y_range(None, 0.0, 1000.0, false);
+        assert!(changed0);
+        // Small fluctuation well inside current bounds: held even after cooldown
+        let (r1, changed1) = stabilize_y_range(Some(r0), 50.0, 950.0, true);
+        assert!(!changed1);
+        assert_eq!(r1, r0);
+
+        // Spike exceeding current bounds: expands immediately even before cooldown
+        let (r2, changed2) = stabilize_y_range(Some(r0), 0.0, 5000.0, false);
+        assert!(changed2);
+        assert!(r2[1] > 5000.0);
+
+        // After spike leaves, holds during cooldown, then shrinks once cooldown elapses
+        let (r3, changed3) = stabilize_y_range(Some(r2), 0.0, 1000.0, false);
+        assert!(!changed3);
+        assert_eq!(r3, r2);
+        let (r4, changed4) = stabilize_y_range(Some(r2), 0.0, 1000.0, true);
+        assert!(changed4);
+        assert!(r4[1] < 2000.0);
     }
 }

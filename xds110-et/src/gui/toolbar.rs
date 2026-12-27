@@ -46,11 +46,13 @@ impl EnergyTraceApp {
                 Color32::from_rgb(220, 80, 80),
             ) {
                 self.show_min_max = !self.show_min_max;
+                self.request_auto_y_resnap();
             }
             ui.separator();
 
             if toggle_button(ui, "Filter", self.filter_enabled, CYAN) {
                 self.filter_enabled = !self.filter_enabled;
+                self.request_auto_y_resnap();
             }
             if self.filter_enabled {
                 if ui
@@ -59,6 +61,7 @@ impl EnergyTraceApp {
                     .clicked()
                 {
                     self.filter_window_idx = self.filter_window_idx.saturating_sub(1);
+                    self.request_auto_y_resnap();
                 }
                 ui.label(
                     RichText::new(format!("{} pts", self.filter_window()))
@@ -76,6 +79,7 @@ impl EnergyTraceApp {
                 {
                     self.filter_window_idx =
                         (self.filter_window_idx + 1).min(FILTER_WINDOWS.len() - 1);
+                    self.request_auto_y_resnap();
                 }
             }
             ui.separator();
