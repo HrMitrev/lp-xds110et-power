@@ -88,6 +88,93 @@ pub fn avg_extent(points: &[PlotPoint]) -> Option<(f64, f64)> {
         })
 }
 
+/// Maximum absolute current across `min_na`/`max_na` for peak unit scaling.
+pub fn peak_magnitude(points: &[PlotPoint]) -> f64 {
+    points
+        .iter()
+        .fold(0.0f64, |acc, p| acc.max(p.max_na.abs()).max(p.min_na.abs()))
+}
+
+/// Bucket-downsample `points` into at most `max_buckets` summary points, preserving
+/// the true mean `avg_na` and exact `min_na`/`max_na` envelope of every bucket.
+pub fn downsample_buckets(points: &[PlotPoint], max_buckets: usize) -> Vec<PlotPoint> {
+    if max_buckets == 0 || points.len() <= max_buckets {
+        return points.to_vec();
+    }
+
+    let n = points.len();
+    let mut out = Vec::with_capacity(max_buckets);
+    for i in 0..max_buckets {
+        let start = i * n / max_buckets;
+        let end = (i + 1) * n / max_buckets;
+        if start >= end {
+            continue;
+        }
+        let slice = &points[start..end];
+        let mut sum = 0.0;
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for p in slice {
+            sum += p.avg_na;
+            min = min.min(p.min_na).min(p.avg_na);
+            max = max.max(p.max_na).max(p.avg_na);
+        }
+        let time_s = 0.5 * (slice[0].time_s + slice[slice.len() - 1].time_s);
+        out.push(PlotPoint {
+            time_s,
+            avg_na: sum / slice.len() as f64,
+            min_na: min,
+            max_na: max,
+        });
+    }
+    out
+}
+
+/// Min/max envelope downsampling of `(time_s, avg_na)` into at most `max_points`
+/// chronological vertices so narrow spikes never disappear in the overview line.
+pub fn downsample_min_max_avg(points: &[PlotPoint], max_points: usize) -> Vec<[f64; 2]> {
+    if max_points == 0 || points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() <= max_points {
+        return points.iter().map(|p| [p.time_s, p.avg_na]).collect();
+    }
+
+    let buckets = (max_points / 2).max(1);
+    let n = points.len();
+    let mut out = Vec::with_capacity(buckets * 2);
+
+    for i in 0..buckets {
+        let start = i * n / buckets;
+        let end = (i + 1) * n / buckets;
+        if start >= end {
+            continue;
+        }
+        let slice = &points[start..end];
+        let mut min_idx = 0usize;
+        let mut max_idx = 0usize;
+        for (j, p) in slice.iter().enumerate().skip(1) {
+            if p.avg_na < slice[min_idx].avg_na {
+                min_idx = j;
+            }
+            if p.avg_na > slice[max_idx].avg_na {
+                max_idx = j;
+            }
+        }
+        if min_idx == max_idx {
+            let p = slice[min_idx];
+            out.push([p.time_s, p.avg_na]);
+        } else if min_idx < max_idx {
+            out.push([slice[min_idx].time_s, slice[min_idx].avg_na]);
+            out.push([slice[max_idx].time_s, slice[max_idx].avg_na]);
+        } else {
+            out.push([slice[max_idx].time_s, slice[max_idx].avg_na]);
+            out.push([slice[min_idx].time_s, slice[min_idx].avg_na]);
+        }
+    }
+    out
+}
+
 pub fn compute_window_stats(points: &[PlotPoint], lo: f64, hi: f64) -> Option<WindowStats> {
     let slice = visible_slice(points, lo, hi);
     if slice.is_empty() {
@@ -181,5 +268,35 @@ mod tests {
             avg_extent(&[pt(0.0, 5.0), pt(1.0, -3.0), pt(2.0, 9.0)]),
             Some((-3.0, 9.0))
         );
+    }
+
+    #[test]
+    fn test_downsample_buckets_preserves_envelope_and_order() {
+        let mut points: Vec<PlotPoint> = (0..100).map(|i| pt(i as f64, 100.0)).collect();
+        // Inject a narrow spike inside bucket 2
+        points[55] = PlotPoint {
+            time_s: 55.0,
+            avg_na: 50_000.0,
+            min_na: 50_000.0,
+            max_na: 50_000.0,
+        };
+        let ds = downsample_buckets(&points, 5);
+        assert_eq!(ds.len(), 5);
+        for w in ds.windows(2) {
+            assert!(w[0].time_s < w[1].time_s);
+        }
+        assert!(ds.iter().any(|p| p.max_na == 50_000.0));
+    }
+
+    #[test]
+    fn test_downsample_min_max_avg_preserves_narrow_spike() {
+        let mut points: Vec<PlotPoint> = (0..1000).map(|i| pt(i as f64 * 0.001, 10.0)).collect();
+        points[437].avg_na = 99_000.0;
+        let ds = downsample_min_max_avg(&points, 40);
+        assert!(ds.len() <= 40);
+        for w in ds.windows(2) {
+            assert!(w[0][0] <= w[1][0]);
+        }
+        assert!(ds.iter().any(|p| (p[1] - 99_000.0).abs() < 1e-6));
     }
 }

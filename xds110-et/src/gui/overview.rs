@@ -5,14 +5,14 @@ use egui_plot::{Line, Plot, PlotPoints, PlotUi, Span, VLine};
 
 use super::view::{self, MIN_SPAN_S, clamp_lenient};
 use super::{EnergyTraceApp, FrameView, OverviewDragMode, PLOT_BACKGROUND};
-use crate::data_series::Unit;
+use crate::data_series::{Unit, downsample_min_max_avg};
 
 const MIN_PX_PER_SEC: f64 = 2.0;
 const MAX_PX_PER_SEC: f64 = 200.0;
 const SCALE_STEP: f64 = 1.3;
 /// Pixel distance within which a window edge can be grabbed.
 const HANDLE_HIT_PX: f64 = 14.0;
-/// Maximum number of points drawn in the overview line.
+/// Maximum number of points drawn in the overview line (min/max decimated).
 const OVERVIEW_MAX_POINTS: usize = 3000;
 const HANDLE_COLOR: Color32 = Color32::from_rgb(255, 230, 80);
 const WINDOW_COLOR: Color32 = Color32::from_rgb(255, 215, 0);
@@ -96,19 +96,17 @@ impl EnergyTraceApp {
         // Keep fixed timeline range on overview X-axis
         plot_ui.set_plot_bounds_x(full_lo..=full_hi.max(full_lo + 1.0));
 
-        let peak = self
-            .points
-            .iter()
-            .fold(0.0f64, |acc, p| acc.max(p.max_na.abs()).max(p.min_na.abs()));
-        let ok = Unit::from_magnitude(peak).factor();
+        // Rebuild spike-preserving min/max overview cache only when point count changes
+        if self.overview_cache_len != self.points.len() {
+            self.overview_cache = downsample_min_max_avg(&self.points, OVERVIEW_MAX_POINTS);
+            self.overview_cache_len = self.points.len();
+        }
 
-        // Downsample for a smooth 60 fps
-        let step = (self.points.len() / OVERVIEW_MAX_POINTS).max(1);
+        let ok = Unit::from_magnitude(self.all_time_peak_na).factor();
         let overview_pts: PlotPoints = self
-            .points
+            .overview_cache
             .iter()
-            .step_by(step)
-            .map(|p| [p.time_s, p.avg_na * ok])
+            .map(|&[t, y]| [t, y * ok])
             .collect();
         plot_ui.line(
             Line::new("overview", overview_pts)
@@ -216,6 +214,7 @@ impl EnergyTraceApp {
     /// Apply a new detail range chosen via the overview and update live-follow state.
     fn set_top_x_range(&mut self, lo: f64, hi: f64) {
         self.top_x_range = Some([lo, hi]);
+        self.follow_full_span = false;
         if let Some(last) = self.points.last() {
             self.was_at_end = view::is_at_end(hi, last.time_s);
         }

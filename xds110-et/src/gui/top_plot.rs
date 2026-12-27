@@ -1,11 +1,13 @@
-//! Detailed (top) plot with wheel zoom and drag panning.
+//! Detailed (top) plot with wheel zoom, drag panning, and automatic bucket downsampling.
+
+use std::borrow::Cow;
 
 use eframe::egui::{self, Color32};
 use egui_plot::{Corner, FilledArea, Legend, Line, Plot, PlotPoints};
 
 use super::view::{self, MIN_SPAN_S};
 use super::{EnergyTraceApp, FrameView, PLOT_BACKGROUND};
-use crate::data_series::visible_slice_padded;
+use crate::data_series::{downsample_buckets, visible_slice_padded};
 
 const AVG_COLOR: Color32 = Color32::from_rgb(80, 220, 110);
 const MIN_COLOR: Color32 = Color32::from_rgb(90, 170, 240);
@@ -29,7 +31,9 @@ impl EnergyTraceApp {
         let x_range = self.top_x_range.unwrap_or([frame.full_lo, full_hi]);
         let y_range_na = self.top_y_range.unwrap_or([-1_000_000.0, 1_000_000.0]);
 
+        let avail_w = ui.available_width();
         let height = (ui.available_height() - OVERVIEW_RESERVED_H).max(180.0);
+        let max_buckets = ((avail_w as usize).max(400) * 2).clamp(800, 8000);
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
 
         let plot = Plot::new("top_detailed_plot")
@@ -81,17 +85,22 @@ impl EnergyTraceApp {
                     }
                 }
 
-                // Only the visible portion (plus neighbours) needs to be handed to the plotter
+                // Only the visible portion (plus neighbours) needs to be rendered;
+                // bucket-downsample large spans to ~2x plot width to stay at 60 fps.
                 let visible = visible_slice_padded(points, x_range[0], x_range[1]);
+                let drawn = if visible.len() > max_buckets {
+                    Cow::Owned(downsample_buckets(visible, max_buckets))
+                } else {
+                    Cow::Borrowed(visible)
+                };
 
-                let avg_pts: PlotPoints =
-                    visible.iter().map(|p| [p.time_s, p.avg_na * k]).collect();
+                let avg_pts: PlotPoints = drawn.iter().map(|p| [p.time_s, p.avg_na * k]).collect();
                 plot_ui.line(Line::new("avg", avg_pts).color(AVG_COLOR).width(1.5));
 
                 if show_min_max {
-                    let xs: Vec<f64> = visible.iter().map(|p| p.time_s).collect();
-                    let ys_min: Vec<f64> = visible.iter().map(|p| p.min_na * k).collect();
-                    let ys_max: Vec<f64> = visible.iter().map(|p| p.max_na * k).collect();
+                    let xs: Vec<f64> = drawn.iter().map(|p| p.time_s).collect();
+                    let ys_min: Vec<f64> = drawn.iter().map(|p| p.min_na * k).collect();
+                    let ys_max: Vec<f64> = drawn.iter().map(|p| p.max_na * k).collect();
 
                     // Shaded envelope between the min and max traces
                     plot_ui.add(
@@ -116,6 +125,7 @@ impl EnergyTraceApp {
         if let Some([lo, hi]) = edit.x {
             self.top_x_range = Some([lo, hi]);
             self.was_at_end = view::is_at_end(hi, full_hi);
+            self.follow_full_span = false;
         }
     }
 }

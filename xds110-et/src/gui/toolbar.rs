@@ -114,7 +114,10 @@ impl EnergyTraceApp {
         }
 
         let total_points = self.points.len();
-        let duration_s = self.points.last().map_or(0.0, |p| p.time_s);
+        let duration_s = match (self.points.first(), self.points.last()) {
+            (Some(first), Some(last)) => (last.time_s - first.time_s).max(0.0),
+            _ => 0.0,
+        };
         match &self.source {
             GuiSource::Live { .. } => {
                 ui.label(format!(

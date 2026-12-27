@@ -15,7 +15,9 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::capture::ProbeControlCommand;
 use crate::cleanup::restart_mcu_direct;
-use crate::data_series::{PlotPoint, Unit, avg_extent, compute_window_stats, visible_slice};
+use crate::data_series::{
+    PlotPoint, Unit, avg_extent, compute_window_stats, peak_magnitude, visible_slice,
+};
 
 const PLOT_BACKGROUND: Color32 = Color32::from_rgb(20, 20, 20);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
@@ -51,6 +53,11 @@ struct FrameView {
 pub struct EnergyTraceApp {
     source: GuiSource,
     points: Vec<PlotPoint>,
+    /// Incrementally maintained peak magnitude (nA) across all `points` (avoids O(N) scan per frame)
+    all_time_peak_na: f64,
+    /// Cached min/max-downsampled overview trace, rebuilt only when `points.len()` changes
+    overview_cache_len: usize,
+    overview_cache: Vec<[f64; 2]>,
 
     // Display controls
     live_mode: bool,
@@ -63,6 +70,7 @@ pub struct EnergyTraceApp {
     top_x_range: Option<[f64; 2]>,
     top_y_range: Option<[f64; 2]>,
     was_at_end: bool,
+    follow_full_span: bool,
     reset_view_requested: bool,
     manual_y_zoom: bool,
 
@@ -92,9 +100,13 @@ impl Drop for EnergyTraceApp {
 
 impl EnergyTraceApp {
     fn new(source: GuiSource, points: Vec<PlotPoint>, live: bool) -> Self {
+        let all_time_peak_na = peak_magnitude(&points);
         Self {
             source,
             points,
+            all_time_peak_na,
+            overview_cache_len: 0,
+            overview_cache: Vec::new(),
             live_mode: live,
             show_min_max: false,
             status_toast: None,
@@ -102,6 +114,7 @@ impl EnergyTraceApp {
             top_x_range: None,
             top_y_range: None,
             was_at_end: live,
+            follow_full_span: live,
             reset_view_requested: true,
             manual_y_zoom: false,
             overview_px_per_sec: 25.0,
@@ -129,6 +142,12 @@ impl EnergyTraceApp {
         Self::new(GuiSource::File { filename }, points, false)
     }
 
+    fn is_live_stream_running(&self) -> bool {
+        matches!(self.source, GuiSource::Live { .. })
+            && self.live_mode
+            && self.capture_error.is_none()
+    }
+
     fn toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
@@ -148,9 +167,13 @@ impl EnergyTraceApp {
     /// The background CSV file logging continues recording uninterrupted.
     fn clear_plot(&mut self) {
         self.points.clear();
+        self.all_time_peak_na = 0.0;
+        self.overview_cache.clear();
+        self.overview_cache_len = 0;
         self.top_x_range = None;
         self.top_y_range = None;
         self.was_at_end = true;
+        self.follow_full_span = true;
         self.reset_view_requested = true;
         self.manual_y_zoom = false;
         self.toast("Graph restarted (CSV logging continues)");
@@ -167,6 +190,12 @@ impl EnergyTraceApp {
 
         let mut new_points = false;
         while let Ok(batch) = rx.try_recv() {
+            for p in &batch {
+                self.all_time_peak_na = self
+                    .all_time_peak_na
+                    .max(p.max_na.abs())
+                    .max(p.min_na.abs());
+            }
             self.points.extend(batch);
             new_points = true;
         }
@@ -189,18 +218,16 @@ impl EnergyTraceApp {
         };
         let (full_lo, end_t) = (first.time_s, last.time_s);
 
-        self.top_x_range = Some(match self.top_x_range {
-            Some([lo, hi]) => {
-                let span = (hi - lo).max(view::MIN_SPAN_S);
-                // If the user was viewing the entire span, keep autoscaling to the full range
-                if span >= (hi - full_lo) - 0.5 {
-                    [full_lo, end_t]
-                } else {
-                    // Slide the window along with newly arriving data
-                    [end_t - span, end_t]
+        self.top_x_range = Some(if self.follow_full_span {
+            [full_lo, end_t]
+        } else {
+            match self.top_x_range {
+                Some([lo, hi]) => {
+                    let span = (hi - lo).max(view::MIN_SPAN_S);
+                    [(end_t - span).max(full_lo), end_t]
                 }
+                None => [full_lo, end_t],
             }
-            None => [full_lo, end_t],
         });
     }
 
@@ -239,12 +266,22 @@ impl eframe::App for EnergyTraceApp {
 
         self.drain_live_data();
 
-        // Keyboard shortcuts: 'r' resets view to full range, 'c' clears graph
-        if ui.input(|i| i.key_pressed(egui::Key::R)) {
-            self.reset_view_requested = true;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::C)) {
-            self.clear_plot();
+        // Plain-key shortcuts ('r' resets view, 'c' clears graph); ignore when modifiers
+        // (e.g. Ctrl+C / Ctrl+R) are held or a text widget owns keyboard focus.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (reset_key, clear_key) = ui.input(|i| {
+                let no_mods = i.modifiers.is_none();
+                (
+                    no_mods && i.key_pressed(egui::Key::R),
+                    no_mods && i.key_pressed(egui::Key::C),
+                )
+            });
+            if reset_key {
+                self.reset_view_requested = true;
+            }
+            if clear_key {
+                self.clear_plot();
+            }
         }
 
         self.show_toolbar(ui);
@@ -252,7 +289,7 @@ impl eframe::App for EnergyTraceApp {
 
         let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
             self.show_waiting_screen(ui);
-            if self.live_mode {
+            if self.is_live_stream_running() {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
             return;
@@ -263,6 +300,7 @@ impl eframe::App for EnergyTraceApp {
             self.top_x_range = Some([full_lo, full_hi]);
             self.top_y_range = None;
             self.was_at_end = true;
+            self.follow_full_span = true;
             self.manual_y_zoom = false;
             self.reset_view_requested = false;
         }
@@ -289,8 +327,8 @@ impl eframe::App for EnergyTraceApp {
         ui.add_space(4.0);
         self.show_overview(ui, &frame);
 
-        // Request repaint in Live mode to maintain smooth rendering
-        if self.live_mode {
+        // Request repaint only while live capture is actively streaming
+        if self.is_live_stream_running() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
     }

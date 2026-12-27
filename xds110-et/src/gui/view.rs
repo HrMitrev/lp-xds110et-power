@@ -47,12 +47,10 @@ pub fn slide_range([lo, hi]: [f64; 2], delta: f64, full_lo: f64, full_hi: f64) -
 pub fn wheel_zoom(ctrl: bool, zoom_delta: f32, scroll_y: f32) -> (f64, f64) {
     const WHEEL_STEP: f64 = 1.15;
     let pinch = ((zoom_delta - 1.0).abs() > 0.001).then_some(zoom_delta as f64);
-    let wheel = (scroll_y.abs() > 0.1).then(|| {
-        if scroll_y > 0.0 {
-            WHEEL_STEP
-        } else {
-            1.0 / WHEEL_STEP
-        }
+    let wheel = (scroll_y.abs() > 0.1).then_some(if scroll_y > 0.0 {
+        WHEEL_STEP
+    } else {
+        1.0 / WHEEL_STEP
     });
 
     if ctrl {
