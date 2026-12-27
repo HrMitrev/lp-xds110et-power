@@ -160,7 +160,7 @@ impl EnergyTraceApp {
                     set_cursor(CursorIcon::Grab);
                 }
             }
-        } else if pressed {
+        } else if pressed && resp.hovered() {
             let Some(coord) = pointer else { return };
             let t = coord.x;
             if (t - win_lo).abs() <= hit_tol {
@@ -173,7 +173,7 @@ impl EnergyTraceApp {
                 self.overview_drag_mode = OverviewDragMode::SlideBody;
                 set_cursor(CursorIcon::Grabbing);
             } else {
-                // Clicked outside: jump-center the window around the click
+                // Clicked outside the yellow window (but inside the overview plot): jump-center
                 let span = (cur_hi - cur_lo).max(MIN_SPAN_S);
                 let [lo, hi] =
                     view::slide_range([t - span / 2.0, t + span / 2.0], 0.0, full_lo, full_hi);
@@ -182,7 +182,9 @@ impl EnergyTraceApp {
                 set_cursor(CursorIcon::Grabbing);
             }
             self.last_overview_drag_t = Some(t);
-        } else if let (Some(coord), Some(last_t)) = (pointer, self.last_overview_drag_t) {
+        } else if self.overview_drag_mode != OverviewDragMode::None
+            && let (Some(coord), Some(last_t)) = (pointer, self.last_overview_drag_t)
+        {
             let delta = coord.x - last_t;
             match self.overview_drag_mode {
                 OverviewDragMode::ResizeLeft => {
