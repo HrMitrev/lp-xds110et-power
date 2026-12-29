@@ -388,6 +388,7 @@ impl eframe::App for EnergyTraceApp {
 /// Launch the eframe application window
 pub fn launch_gui(app: EnergyTraceApp) -> Result<(), Box<dyn std::error::Error>> {
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("xds110-et")
         .with_title("XDS110 EnergyTrace Power Monitor")
         .with_inner_size([1100.0, 750.0])
         .with_min_inner_size([650.0, 450.0]);
